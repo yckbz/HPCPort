@@ -392,30 +392,49 @@ def build_mcp(daemon) -> MCPServer:
 
 
 def _mcp_snippets(project_name: str, port: int) -> dict[str, dict]:
+    """Return copy-ready MCP client configs for the Web dashboard and CLI.
+
+    ``scope`` tells where the snippet belongs:
+      - ``global``: user-level config added once. ``hpcport mcp`` without
+        ``--project`` picks the project from the agent's working directory, so a
+        single entry serves every registered project and the tool list does not
+        grow with the number of projects.
+      - ``project``: bound to this project. Keep it in the project's own config
+        so each session still loads exactly one HPCPort entry.
+    ``alt`` is an optional one-line alternative (pinned project or HTTP URL).
+    """
     http_url = "http://127.0.0.1:%d/p/%s/mcp" % (port, project_name)
+    pinned = json.dumps(["mcp", "--project", project_name])
     return {
         "codex": {
             "title": "OpenAI Codex CLI (~/.codex/config.toml)",
+            "scope": "global",
             "code": (
                 "[mcp_servers.hpcport]\n"
                 'command = "hpcport"\n'
-                'args = ["mcp", "--project", "%s"]\n' % project_name
+                'args = ["mcp"]\n'
             ),
-            "http_note": 'Or HTTP: url = "%s"' % http_url,
+            "alt": "Pin this project: args = %s  |  or HTTP: url = \"%s\"" % (pinned, http_url),
         },
         "opencode": {
-            "title": "OpenCode (opencode.jsonc)",
+            "title": "OpenCode (~/.config/opencode/opencode.json)",
+            "scope": "global",
             "code": json.dumps({
                 "mcp": {
                     "hpcport": {
-                        "type": "remote",
-                        "url": http_url,
+                        "type": "local",
+                        "command": ["hpcport", "mcp"],
                     }
                 }
             }, indent=2),
+            "alt": ("Or HTTP in this project's opencode.json: "
+                    "{\"type\": \"remote\", \"url\": \"%s\"}" % http_url),
         },
         "antigravity": {
-            "title": "Antigravity (mcp_config.json)",
+            # Antigravity may start MCP servers from $HOME rather than the
+            # workspace, so cwd matching cannot be trusted: pin the project.
+            "title": "Antigravity (this project's .agents/mcp_config.json)",
+            "scope": "project",
             "code": json.dumps({
                 "mcpServers": {
                     "hpcport": {
@@ -426,7 +445,8 @@ def _mcp_snippets(project_name: str, port: int) -> dict[str, dict]:
             }, indent=2),
         },
         "dsh": {
-            "title": "DeepSeek Harness / DSH (dsh-mcp-client)",
+            "title": "DeepSeek Harness / DSH (dsh-mcp-client, this project only)",
+            "scope": "project",
             "code": json.dumps({
                 "mcpServers": {
                     "hpcport": {
@@ -437,15 +457,12 @@ def _mcp_snippets(project_name: str, port: int) -> dict[str, dict]:
             }, indent=2),
         },
         "claude_code": {
-            "title": "Claude Code (.mcp.json — native MCP Tasks)",
-            "code": json.dumps({
-                "mcpServers": {
-                    "hpcport": {
-                        "type": "http",
-                        "url": http_url,
-                    }
-                }
-            }, indent=2),
+            "title": "Claude Code (user scope, native MCP Tasks)",
+            "scope": "global",
+            "code": "claude mcp add --scope user hpcport -- hpcport mcp\n",
+            "alt": ("Or HTTP in this project's .mcp.json: "
+                    "{\"mcpServers\": {\"hpcport\": {\"type\": \"http\", \"url\": \"%s\"}}}"
+                    % http_url),
         },
     }
 

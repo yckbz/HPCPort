@@ -2383,8 +2383,9 @@ function renderProjectCard(p) {
             `).join("")}
           </div>
           <div class="muted text-xs" style="margin-bottom:4px">${esc(activeSnip.title || "")}</div>
+          ${activeSnip.scope ? `<div class="text-xs" style="margin-bottom:6px;color:var(--text-secondary)">${esc(i18n.t(activeSnip.scope === "global" ? "mcpScopeGlobal" : "mcpScopeProject"))}</div>` : ""}
           <pre class="code-block" style="margin-top:0">${esc(activeSnip.code || "")}</pre>
-          ${activeSnip.http_note ? `<div class="muted text-xs mono" style="margin-top:6px">${esc(activeSnip.http_note)}</div>` : ""}
+          ${activeSnip.alt ? `<div class="muted text-xs mono" style="margin-top:6px;overflow-wrap:anywhere">${esc(activeSnip.alt)}</div>` : ""}
         </div>
       ` : ""}
 

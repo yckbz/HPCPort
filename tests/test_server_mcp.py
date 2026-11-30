@@ -530,6 +530,20 @@ def test_web_auth_csrf_and_web_only_approval(hpc_home, tmp_path):
         snips = client.get("/api/projects/demo/mcp-snippets").json()["snippets"]
         for key in ("codex", "opencode", "antigravity", "dsh", "claude_code"):
             assert key in snips
+            assert snips[key]["scope"] in ("global", "project")
+        # Global snippets rely on cwd matching: one entry serves every project, so the
+        # project name must not be baked into the copied config.
+        for key in ("codex", "opencode", "claude_code"):
+            assert snips[key]["scope"] == "global"
+            assert "demo" not in snips[key]["code"]
+            assert "hpcport mcp" in snips[key]["code"] or '"mcp"' in snips[key]["code"]
+            assert "demo" in snips[key]["alt"]
+        assert snips["dsh"]["scope"] == "project"
+        assert "/p/demo/mcp" in snips["dsh"]["code"]
+        # Antigravity may start servers outside the workspace, so it stays pinned.
+        assert snips["antigravity"]["scope"] == "project"
+        assert json.loads(snips["antigravity"]["code"])["mcpServers"]["hpcport"]["args"] == [
+            "mcp", "--project", "demo"]
 
         # Enable web_only_approval -> CLI token cannot approve, read PIN, OR weaken config/policies!
         client.patch("/api/config", json={"web_only_approval": True},

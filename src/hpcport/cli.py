@@ -212,6 +212,14 @@ def _cmd_pin(args) -> None:
     _cmd_web(args)
 
 
+_SNIPPET_SCOPE_HINTS = {
+    "global": ("Add once in your user-level config: it matches the project from the agent's "
+               "working directory, so one entry serves every registered project."),
+    "project": ("Bound to this project: keep it in this project's own config so each "
+                "session loads only one HPCPort entry."),
+}
+
+
 def _cmd_snippets(args) -> None:
     port = stdio_bridge.ensure_daemon(port=_port(args))
     r = _api(port, "GET", "/api/projects/%s/mcp-snippets" % urllib.parse.quote(args.project))
@@ -222,9 +230,12 @@ def _cmd_snippets(args) -> None:
             sys.exit("unknown agent %r (choose from: %s)" % (key, ", ".join(snippets)))
         s = snippets[key]
         print("=== %s ===" % s["title"])
-        print(s["code"])
-        if s.get("http_note"):
-            print(s["http_note"])
+        hint = _SNIPPET_SCOPE_HINTS.get(s.get("scope"))
+        if hint:
+            print("# " + hint)
+        print(s["code"].rstrip("\n"))
+        if s.get("alt"):
+            print("# " + s["alt"])
         print()
 
 
