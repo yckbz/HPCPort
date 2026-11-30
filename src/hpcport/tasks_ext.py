@@ -152,9 +152,12 @@ class TasksExtension(Extension):
                 project = self._resolve_project(ctx)
                 if project in self.daemon.settings.retired_projects:
                     raise WaitError("project_retired", project=project)
-                if not project or project not in self.daemon.projects:
-                    raise WaitError("unknown_project" if project else "unbound_project",
-                                    project=project or "")
+                if project and project not in self.daemon.projects:
+                    raise WaitError("unknown_project", project=project)
+                if not project:
+                    cwd = _header(ctx, "x-hpcport-cwd")
+                    raise (WaitError("unbound_cwd", cwd=cwd) if cwd
+                           else WaitError("unbound_project", project=""))
                 self.daemon.waits.init_cursor(project, session_key)
                 wait = self.daemon.waits.register(
                     project,

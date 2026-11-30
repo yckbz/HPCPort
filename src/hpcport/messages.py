@@ -72,8 +72,10 @@ def cluster_line(cl) -> str:
     return line
 
 
-def server_instructions(project) -> str:
+def server_instructions(project, cwd: str | None = None) -> str:
     if project is None:
+        if cwd:
+            return P.SERVER_INSTRUCTIONS_UNBOUND_CWD.format(cwd=cwd)
         return P.SERVER_INSTRUCTIONS_UNBOUND
     local_part = " (local directory `%s`)" % project.local_dir if project.local_dir else ""
     clusters = (

@@ -25,6 +25,12 @@ You are connected to HPCPort, but the current workspace is not yet registered as
 Call `open_dashboard(tab="settings")` to open the HPCPort Web dashboard so the user can register this project and attach a compute server, or ask the user to run `hpcport project init`.
 """
 
+SERVER_INSTRUCTIONS_UNBOUND_CWD = """\
+You are connected to HPCPort, but the working directory `{cwd}` is not inside any registered project.
+If this is the project folder, call `open_dashboard(tab="settings")` so the user can register it and attach a compute server.
+If it is not (some MCP clients start servers from the home directory instead of the workspace), ask the user to pin the project in this client's HPCPort MCP config with `hpcport mcp --project <name>`.
+"""
+
 CLUSTER_LINE_SLURM = (
     "- {name} (slurm): remote root `{root}`; partitions {partitions}; "
     "max {max_jobs} concurrent jobs; max exec timeout {exec_timeout}s"
@@ -217,6 +223,7 @@ PROPOSE_OK = "Proposed preset update for `{cluster}` (proposal #{id}, approval #
 ERRORS = {
     "unknown_project": "Unknown project `{project}`. Use `open_dashboard(tab=\"settings\")` to register it.",
     "unbound_project": "Current directory is not bound to any registered HPCPort project. Call `open_dashboard(tab=\"settings\")` to register a project.",
+    "unbound_cwd": "Working directory `{cwd}` is not inside any registered HPCPort project. If this is not the project folder, the MCP client started HPCPort elsewhere: ask the user to pin the project with `hpcport mcp --project <name>` in this client's HPCPort MCP config. Otherwise call `open_dashboard(tab=\"settings\")` to register it.",
     "unknown_cluster": "Server `{cluster}` is not attached to this project (attached: {clusters}).",
     "not_slurm": "Server `{cluster}` has `scheduler: none` (no Slurm). Run commands there with `remote_exec` (use `background=True` for long tasks).",
     "empty_arg": "Argument `{arg}` must not be empty.",

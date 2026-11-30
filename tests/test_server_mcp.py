@@ -637,6 +637,21 @@ def test_unbound_dynamic_cwd_detach_and_internal_job_cancel(hpc_home, tmp_path):
         assert r_info.status_code == 200
         assert "project `demo`" in r_info.json()["result"]["content"][0]["text"]
 
+        # A client that starts the bridge outside every project (e.g. from $HOME) is told
+        # which directory it sent and how to pin the project, by info and by project tools.
+        elsewhere = str(tmp_path / "not-a-project")
+        for rid, name in ((3, "info"), (4, "jobs")):
+            r = client.post(
+                "/mcp",
+                headers={"Accept": "application/json, text/event-stream",
+                         "Mcp-Session-Id": sid, "X-HPCPort-Cwd": elsewhere},
+                json={"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                      "params": {"name": name, "arguments": {}}},
+            )
+            text = r.json()["result"]["content"][0]["text"]
+            assert "`%s`" % elsewhere in text, (name, text)
+            assert "--project <name>" in text, (name, text)
+
         # 2. Authenticate Web client
         client.post("/api/auth/pin", json={"pin": d.pairing_pin}, headers={"X-HPCPort-UI": "1"})
 
