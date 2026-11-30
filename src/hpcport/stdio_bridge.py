@@ -125,7 +125,7 @@ def build_forward_headers(
     if session_id:
         headers["Mcp-Session-Id"] = session_id
     if cwd:
-        headers["X-HPCPort-Cwd"] = cwd
+        headers.update(config.cwd_headers(cwd))
     if client_id:
         headers["X-HPCPort-Client"] = client_id
     detected_version = protocol_version

@@ -18,6 +18,7 @@ import dataclasses
 import math
 import os
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -527,6 +528,31 @@ def _parse_project(name: str, d: dict, path: str,
         submit=submit,
         gateway=gateway,
     )
+
+
+# The stdio bridge tells the daemon its working directory in HTTP headers.
+# Header values are Latin-1 on the wire, so a path with other characters
+# (e.g. Chinese) cannot be sent as is: it goes percent-encoded (UTF-8, with
+# surrogateescape for undecodable bytes) in CWD_ENCODED_HEADER. The plain
+# CWD_HEADER is still sent for ASCII paths, for daemons that predate it.
+CWD_HEADER = "X-HPCPort-Cwd"
+CWD_ENCODED_HEADER = "X-HPCPort-Cwd-Encoded"
+
+
+def cwd_headers(cwd: str) -> dict[str, str]:
+    headers = {CWD_ENCODED_HEADER: urllib.parse.quote(
+        cwd, safe="/", encoding="utf-8", errors="surrogateescape")}
+    if cwd.isascii():
+        headers[CWD_HEADER] = cwd
+    return headers
+
+
+def cwd_from_headers(get) -> str | None:
+    """Working directory sent by a bridge; ``get(name)`` reads one header."""
+    encoded = get(CWD_ENCODED_HEADER.lower())
+    if encoded:
+        return urllib.parse.unquote(encoded, encoding="utf-8", errors="surrogateescape")
+    return get(CWD_HEADER.lower()) or None
 
 
 def resolve_project_by_cwd(cwd: str | Path, projects: dict[str, Project]) -> str | None:

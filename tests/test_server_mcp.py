@@ -250,6 +250,16 @@ def test_stdio_bridge_resolve_and_headers(hpc_home, tmp_path):
     assert hdrs["MCP-Method"] == "tools/call"
     assert hdrs["MCP-Name"] == "wait_for"
 
+    # Non-ASCII working directories travel percent-encoded (header values are
+    # Latin-1 on the wire); ASCII ones also keep the plain header for old daemons.
+    from hpcport import config as cfg
+    for cwd, plain in (("/Users/me/\u9879\u76ee a%b", False), ("/Users/me/proj a", True)):
+        hdrs, _ = build_forward_headers('{"jsonrpc": "2.0", "id": 1, "method": "ping"}', cwd=cwd)
+        for value in hdrs.values():
+            value.encode("ascii")
+        assert ("X-HPCPort-Cwd" in hdrs) is plain
+        assert cfg.cwd_from_headers(lambda name: {k.lower(): v for k, v in hdrs.items()}.get(name)) == cwd
+
 
 def test_retire_project_preserves_history_and_reserves_name(hpc_home, tmp_path):
     d, ex, app, _, remote, local = _make_app(hpc_home, tmp_path)
@@ -665,6 +675,22 @@ def test_unbound_dynamic_cwd_detach_and_internal_job_cancel(hpc_home, tmp_path):
             text = r.json()["result"]["content"][0]["text"]
             assert "`%s`" % elsewhere in text, (name, text)
             assert "--project <name>" in text, (name, text)
+
+        # Non-ASCII directories (sent percent-encoded) are matched and reported intact.
+        from urllib.parse import quote
+        cn_dir = tmp_path / "\u4e2d\u6587\u9879\u76ee"
+        cn_dir.mkdir()
+        d.settings.create_project("cn", str(cn_dir))
+        for rid, cwd, expect in ((5, cn_dir / "\u5b50\u76ee\u5f55", "project `cn`"),
+                                 (6, tmp_path / "\u672a\u767b\u8bb0", "`%s`" % (tmp_path / "\u672a\u767b\u8bb0"))):
+            r = client.post(
+                "/mcp",
+                headers={"Accept": "application/json, text/event-stream",
+                         "Mcp-Session-Id": sid, "X-HPCPort-Cwd-Encoded": quote(str(cwd))},
+                json={"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                      "params": {"name": "info", "arguments": {}}},
+            )
+            assert expect in r.json()["result"]["content"][0]["text"]
 
         # 2. Authenticate Web client
         client.post("/api/auth/pin", json={"pin": d.pairing_pin}, headers={"X-HPCPort-UI": "1"})

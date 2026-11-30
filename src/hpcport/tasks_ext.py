@@ -125,7 +125,7 @@ class TasksExtension(Extension):
     def _resolve_project(self, ctx: ServerRequestContext[Any, Any]) -> str | None:
         project = _header(ctx, "x-hpcport-project")
         if not project:
-            cwd = _header(ctx, "x-hpcport-cwd")
+            cwd = config.cwd_from_headers(lambda name: _header(ctx, name))
             if cwd:
                 with self.daemon.lock:
                     project = config.resolve_project_by_cwd(cwd, self.daemon.projects)
@@ -155,7 +155,7 @@ class TasksExtension(Extension):
                 if project and project not in self.daemon.projects:
                     raise WaitError("unknown_project", project=project)
                 if not project:
-                    cwd = _header(ctx, "x-hpcport-cwd")
+                    cwd = config.cwd_from_headers(lambda name: _header(ctx, name))
                     raise (WaitError("unbound_cwd", cwd=cwd) if cwd
                            else WaitError("unbound_project", project=""))
                 self.daemon.waits.init_cursor(project, session_key)

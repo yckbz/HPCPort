@@ -74,10 +74,14 @@ def _ctx_header(ctx: Context, name: str) -> str | None:
     return headers.get(name) or headers.get(name.lower())
 
 
+def _ctx_cwd(ctx: Context) -> str | None:
+    return config.cwd_from_headers(lambda name: _ctx_header(ctx, name))
+
+
 def _project_and_session(ctx: Context, daemon=None) -> tuple[str | None, str]:
     project = _ctx_header(ctx, "x-hpcport-project") or None
     if project is None and daemon is not None:
-        cwd = _ctx_header(ctx, "x-hpcport-cwd")
+        cwd = _ctx_cwd(ctx)
         if cwd:
             with daemon.lock:
                 project = config.resolve_project_by_cwd(cwd, daemon.projects)
@@ -148,7 +152,7 @@ def build_mcp(daemon) -> MCPServer:
             if not needs_project:
                 return call()
             if not proj:
-                cwd = _ctx_header(ctx, "x-hpcport-cwd")
+                cwd = _ctx_cwd(ctx)
                 raise JobError("unbound_cwd", cwd=cwd) if cwd else JobError("unbound_project")
             with daemon.project_activity(proj):
                 daemon.waits.init_cursor(proj, skey)
@@ -343,7 +347,7 @@ def build_mcp(daemon) -> MCPServer:
                 raise JobError("project_retired", project=p)
             proj = daemon.projects.get(p) if p else None
             text = messages.server_instructions(
-                proj, cwd=None if p else _ctx_header(ctx, "x-hpcport-cwd"))
+                proj, cwd=None if p else _ctx_cwd(ctx))
             if proj is not None:
                 daemon.waits.init_cursor(proj.name, s)
                 st = daemon.submits.status(proj.name)
