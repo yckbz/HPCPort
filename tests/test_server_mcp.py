@@ -536,13 +536,13 @@ def test_web_auth_csrf_and_web_only_approval(hpc_home, tmp_path):
         for key in ("codex", "opencode", "claude_code"):
             assert snips[key]["scope"] == "global"
             assert "demo" not in snips[key]["code"]
-            assert "hpcport mcp" in snips[key]["code"] or '"mcp"' in snips[key]["code"]
+            assert "--project" not in snips[key]["code"]
             assert "demo" in snips[key]["alt"]
         assert snips["dsh"]["scope"] == "project"
         assert "/p/demo/mcp" in snips["dsh"]["code"]
         # Antigravity may start servers outside the workspace, so it stays pinned.
         assert snips["antigravity"]["scope"] == "project"
-        assert json.loads(snips["antigravity"]["code"])["mcpServers"]["hpcport"]["args"] == [
+        assert json.loads(snips["antigravity"]["code"])["mcpServers"]["hpcport"]["args"][-3:] == [
             "mcp", "--project", "demo"]
 
         # Enable web_only_approval -> CLI token cannot approve, read PIN, OR weaken config/policies!
@@ -1334,3 +1334,64 @@ def test_approval_decide_hardening_and_client_header_notice_isolation(hpc_home, 
         txt_b = call_with_client("stdio-client-B", 4, "jobs")
         assert "[HPCPort notices]" in txt_a and "gpu01" in txt_a
         assert "[HPCPort notices]" in txt_b and "gpu01" in txt_b
+
+
+def test_snippets_launch_hpcport_by_absolute_path():
+    import shlex
+
+    from hpcport import server
+
+    tomllib = pytest.importorskip("tomllib")  # Python 3.11+
+
+    cmd = ["/opt/My Tools/bin/hpcport"]
+    snips = server._mcp_snippets("demo", 8765, command=cmd)
+    codex = tomllib.loads(snips["codex"]["code"])["mcp_servers"]["hpcport"]
+    assert codex == {"command": cmd[0], "args": ["mcp"]}
+    assert json.loads(snips["opencode"]["code"])["mcp"]["hpcport"]["command"] == cmd + ["mcp"]
+    anti = json.loads(snips["antigravity"]["code"])["mcpServers"]["hpcport"]
+    assert anti == {"command": cmd[0], "args": ["mcp", "--project", "demo"]}
+    claude = shlex.split(snips["claude_code"]["code"])
+    assert claude[claude.index("--") + 1:] == cmd + ["mcp"]
+
+    # Interpreter fallback: the module invocation is split into command + args.
+    py = ["/usr/bin/python3", "-m", "hpcport.cli"]
+    snips = server._mcp_snippets("demo", 8765, command=py)
+    codex = tomllib.loads(snips["codex"]["code"])["mcp_servers"]["hpcport"]
+    assert codex == {"command": py[0], "args": py[1:] + ["mcp"]}
+    anti = json.loads(snips["antigravity"]["code"])["mcpServers"]["hpcport"]
+    assert anti["args"] == py[1:] + ["mcp", "--project", "demo"]
+
+
+def test_hpcport_command_never_relies_on_path(tmp_path, monkeypatch):
+    from hpcport import server
+
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    python = venv_bin / "python"
+    python.write_text("")
+    monkeypatch.setattr(sys, "executable", str(python))
+
+    # Nothing next to the interpreter and nothing on PATH: run the module.
+    monkeypatch.setattr(server.shutil, "which", lambda name: None)
+    assert server._hpcport_command() == [str(python), "-m", "hpcport.cli"]
+
+    # The console script beside the interpreter.
+    script = venv_bin / "hpcport"
+    script.write_text("#!%s\n" % python)
+    script.chmod(0o755)
+    assert server._hpcport_command() == [str(script)]
+
+    # A PATH entry of the same install wins (shorter, e.g. ~/.local/bin/hpcport).
+    link_dir = tmp_path / "local" / "bin"
+    link_dir.mkdir(parents=True)
+    (link_dir / "hpcport").symlink_to(script)
+    monkeypatch.setattr(server.shutil, "which", lambda name: str(link_dir / "hpcport"))
+    assert server._hpcport_command() == [str(link_dir / "hpcport")]
+
+    # A PATH entry of another install is ignored.
+    other = tmp_path / "other-hpcport"
+    other.write_text("#!/somewhere/else/python\n")
+    other.chmod(0o755)
+    monkeypatch.setattr(server.shutil, "which", lambda name: str(other))
+    assert server._hpcport_command() == [str(script)]
+    assert all(Path(p).is_absolute() for p in server._hpcport_command()[:1])
