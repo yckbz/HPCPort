@@ -163,19 +163,24 @@ HPCPort 同时支持**自动拉起守护进程的 stdio 桥接器**（`hpcport m
 |---|---|---|
 | **Codex CLI** | stdio（`hpcport mcp`）或 HTTP | 180 秒短等 + `[HPCPort notices]` |
 | **OpenCode** | Streamable HTTP 或 stdio | 180 秒短等 + `[HPCPort notices]` |
-| **Antigravity** | stdio（`hpcport mcp`） | 180 秒短等 + `[HPCPort notices]` |
+| **Antigravity** | stdio（`hpcport mcp --project <name>`，按项目配置） | 180 秒短等 + `[HPCPort notices]` |
 | **DeepSeek Harness (DSH)** | Streamable HTTP 或 stdio | 180 秒短等 + `[HPCPort notices]` |
 | **Claude Code** | Streamable HTTP 或 stdio | 原生 **MCP Tasks**（`io.modelcontextprotocol/tasks`） |
 
-在 Web 控制台的 **设置 → 项目管理与 MCP 接入配置** 中可直接切换上述 5 种客户端并一键复制完整配置。
+在 Web 控制台的 **设置 → 项目管理与 MCP 接入配置** 中可直接切换上述 5 种客户端并一键复制完整配置（也可运行 `hpcport snippets <project>`）。
 
-通用 stdio 配置示例（跨项目自动按当前目录匹配）：
+- **一个入口覆盖全部项目**：Codex CLI、OpenCode、Claude Code 只需在用户级配置中添加一个 `hpcport mcp` 入口，按 Agent 启动时所在目录匹配项目，无需为每个项目各配一个 MCP，之后新登记的项目也不用改配置。
+- **绝对路径**：配置片段使用当前安装的 HPCPort 绝对路径启动，因为从 Dock、启动器或 IDE 打开的 Agent 往往没有把 `~/.local/bin` 加入 `PATH`。
+- **按项目固定**：Antigravity 可能从用户主目录而非工作区启动 MCP 服务器，因此其片段固定项目（`--project <name>`），应写在该项目自己的 `.agents/mcp_config.json` 中。HTTP 地址（DSH 或各 HTTP 备选写法）同样绑定单个项目，应写在该项目自己的配置中。
+- 若工作目录未匹配到任何项目，工具会提示 HPCPort 实际收到的目录以及如何固定项目。
+
+通用 stdio 配置示例（跨项目自动按当前目录匹配；将路径替换为 `which hpcport` 的输出）：
 
 ```json
 {
   "mcpServers": {
     "hpcport": {
-      "command": "hpcport",
+      "command": "/Users/you/.local/bin/hpcport",
       "args": ["mcp"]
     }
   }

@@ -163,19 +163,24 @@ HPCPort supports **both** a zero-daemon-setup stdio bridge (`hpcport mcp`, which
 |---|---|---|
 | **Codex CLI** | stdio (`hpcport mcp`) or HTTP | 180s short-wait + `[HPCPort notices]` |
 | **OpenCode** | Streamable HTTP or stdio | 180s short-wait + `[HPCPort notices]` |
-| **Antigravity** | stdio (`hpcport mcp`) | 180s short-wait + `[HPCPort notices]` |
+| **Antigravity** | stdio (`hpcport mcp --project <name>`, per project) | 180s short-wait + `[HPCPort notices]` |
 | **DeepSeek Harness (DSH)** | Streamable HTTP or stdio | 180s short-wait + `[HPCPort notices]` |
 | **Claude Code** | Streamable HTTP or stdio | Native **MCP Tasks** (`io.modelcontextprotocol/tasks`) |
 
-You can copy exact, pre-filled config snippets for all 5 clients inside **Settings → Projects → Connect Your Agent (MCP)** in the Web dashboard.
+You can copy exact, pre-filled config snippets for all 5 clients inside **Settings → Projects → Connect Your Agent (MCP)** in the Web dashboard (or run `hpcport snippets <project>`).
 
-Example stdio config (works across projects automatically via `cwd`):
+- **One entry for every project.** Codex CLI, OpenCode and Claude Code get a single user-level `hpcport mcp` entry. It picks the project from the directory the agent starts in, so you do not add one MCP server per project, and a project registered later works without touching the config.
+- **Absolute path.** Snippets launch HPCPort by the absolute path of the running install, because agents started from the Dock, a launcher or an IDE often lack `~/.local/bin` on `PATH`.
+- **Pinned per project.** Antigravity may start MCP servers from the home directory instead of the workspace, so its snippet pins the project (`--project <name>`) and belongs in that project's own `.agents/mcp_config.json`. HTTP URLs (DSH, or the HTTP alternatives) are also bound to one project; put them in that project's own config.
+- If a working directory matches no project, the tools say which directory HPCPort saw and how to pin the project.
+
+Example stdio config (works across projects automatically via `cwd`; replace the path with the output of `which hpcport`):
 
 ```json
 {
   "mcpServers": {
     "hpcport": {
-      "command": "hpcport",
+      "command": "/Users/you/.local/bin/hpcport",
       "args": ["mcp"]
     }
   }
