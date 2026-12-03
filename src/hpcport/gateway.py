@@ -535,13 +535,13 @@ class GatewayService:
             files.append(str(lp))
         facts = self.facts(project, cl)
 
-        def spelled(mode):
-            return [d for path, rp, m in facts["dirs"] if m == mode for d in (path, rp)]
-
+        # Writable: only directories that resolved (not missing, not a link to /).
+        # Read-only spellings stay protected either way.
+        rw = [d for path, rp, m in facts["dirs"] if m == remote_dirs.RW and rp for d in (path, rp)]
+        ro = [d for path, rp, m in facts["dirs"] if m == remote_dirs.RO for d in (path, rp)]
         found = guard.check(
             command,
-            guard.place_for(spelled(remote_dirs.RW), wd, facts["home"], cl.extra_paths,
-                            spelled(remote_dirs.RO)),
+            guard.place_for(rw, wd, facts["home"], cl.extra_paths, ro),
             cl.gateway_allow,
             scheduler=cl.scheduler,
         )

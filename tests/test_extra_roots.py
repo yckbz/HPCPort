@@ -455,3 +455,17 @@ def test_workdir_is_spelled_through_a_read_write_directory(hpc_home, tmp_path):
     with pytest.raises(JobError) as e:
         d.jobs.submit("p1", "hpc", run1, ["s.sh"], desc="b", wait_s=0)
     assert e.value.code == "duplicate"
+
+
+def test_directory_resolving_to_filesystem_root_counts_as_unresolved(hpc_home, tmp_path,
+                                                                      monkeypatch):
+    assert remote_dirs.parse_resolved("HPCP_DIR 0 /\nHPCP_DIR 1 /x\n", 2) == [None, "/x"]
+    monkeypatch.setattr(guard, "SHARED", ())
+    d, _, _, _, _, _ = _setup(hpc_home, tmp_path)
+    slash = tmp_path / "slash"
+    slash.symlink_to("/")
+    d.settings.update_project("p1", {"clusters": {"hpc": {"extra_roots": [
+        {"path": str(slash), "mode": "rw"}]}}})
+    d.permissions.wait_s = 0.05
+    with pytest.raises(NeedsApproval):
+        d.gateway.exec("p1", "hpc", "rm -rf %s/hpcport-test-missing" % slash)

@@ -7,7 +7,7 @@ means writable, inside only read-only ones means readable.
 
 Paths are checked both as configured and as resolved on the server with
 `pwd -P`, since login and compute nodes may expose different symlinks.
-A directory that resolves to `/` never contains anything.
+A directory that resolves to `/` counts as unresolved and contains nothing.
 """
 
 from __future__ import annotations
@@ -50,14 +50,15 @@ def resolve_lines(paths: list[str]) -> str:
 
 
 def parse_resolved(out: str, n: int) -> list[str | None]:
-    """Parse `resolve_lines` output into one resolved path (or None) per directory."""
+    """Parse `resolve_lines` output into one resolved path (or None) per directory;
+    `/` (a link to the filesystem root) is treated as unresolved."""
     real: list[str | None] = [None] * n
     for line in out.splitlines():
         key, _, rest = line.partition(" ")
         if key != "HPCP_DIR":
             continue
         idx, _, path = rest.partition(" ")
-        if idx.isdigit() and int(idx) < n and path.startswith("/"):
+        if idx.isdigit() and int(idx) < n and path.startswith("/") and path != "/":
             real[int(idx)] = path
     return real
 
