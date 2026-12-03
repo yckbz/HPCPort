@@ -426,14 +426,35 @@ def format_notice(n: dict) -> str:
         return tmpl.format(wait_id=b["wait_id"], timeout_h=b["timeout_h"])
     if reason == "standing_changed":
         lims = b.get("limits")
-        text = ""
-        if lims:
-            text = P.STANDING_LIMITS.format(limits=", ".join(
-                "%s=%s" % (k, P.STANDING_UNLIMITED if v is None else fmt_qty(v))
-                for k, v in lims.items()))
+        text = P.STANDING_LIMITS.format(**budget_parts(lims)) if lims else ""
         return tmpl.format(action=P.STANDING_ACTIONS.get(b.get("action"), b.get("action")),
                            limits=text)
     return "%s: %s" % (reason, json.dumps(b, ensure_ascii=False))
+
+
+def budget_parts(limits: dict, used: dict | None = None) -> dict:
+    """Per-submission and cumulative parts of a standing budget, named so that the
+    single-submission limits are never mistaken for the cumulative ones."""
+    def limit(key):
+        v = limits.get(key)
+        return P.STANDING_UNLIMITED if v is None else fmt_qty(v)
+
+    single = ", ".join("%s %s" % (limit(f), P.BUDGET_UNITS[f]) for f in ("core_hours", "gpu_hours"))
+    total = ", ".join(
+        ("%s / %s %s" % (fmt_qty(used.get(f, 0)), limit("total_" + f), unit) if used is not None
+         else "%s %s" % (limit("total_" + f), unit))
+        for f, unit in P.BUDGET_UNITS.items())
+    return {"single": single, "total": total}
+
+
+def budget_section(status: dict) -> str:
+    """Budget section of `info` from `Submits.status`."""
+    if not status["approval"]:
+        return P.INFO_BUDGET_AUTO
+    if not status["standing"]:
+        return P.INFO_BUDGET_NONE
+    return P.INFO_BUDGET_STANDING.format(
+        **budget_parts(status["standing"]["limits"], status["used"] or {}))
 
 
 def with_notices(text: str, notices: list[dict]) -> str:

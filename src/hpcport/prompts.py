@@ -165,8 +165,20 @@ NOTICE_TEXTS = {
 }
 
 STANDING_ACTIONS = {"granted": "granted", "adjusted": "adjusted the limits of", "revoked": "revoked"}
-STANDING_LIMITS = " (now: {limits})"
+STANDING_LIMITS = " (now: per submission {single}; cumulative {total})"
 STANDING_UNLIMITED = "unlimited"
+# Budget units, keyed by usage figure
+BUDGET_UNITS = {"jobs": "jobs", "core_hours": "core-h", "gpu_hours": "GPU-h"}
+
+# Budget section of `info`
+INFO_BUDGET_AUTO = "\n## Compute budget\n- Auto-approval enabled.\n"
+INFO_BUDGET_NONE = "\n## Compute budget\n- No standing budget active (Slurm submissions require approval).\n"
+INFO_BUDGET_STANDING = (
+    "\n## Standing budget\n"
+    "- Per submission (one `submit` call): at most {single}\n"
+    "- Cumulative since granted (used / limit): {total}\n"
+    "- A submission exceeding either waits for user approval.\n"
+)
 
 SUBMIT_OK = "Submitted batch `{batch}` on `{cluster}` ({n} job(s): {sent_part}{held_part}{res_part})."
 SUBMIT_PENDING = (

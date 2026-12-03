@@ -174,7 +174,21 @@ def test_approval_adjusts_existing_budget_without_resetting_usage(hpc_home, tmp_
     texts = [messages.format_notice(dict(r, body=json.loads(r["body"]))) for r in rows]
     assert texts[0].startswith("The user granted this project's standing budget (now: ")
     assert "adjusted the limits of" in texts[1]
-    assert "total_core_hours=20" in texts[1] and "total_gpu_hours=1000" in texts[1]
+    assert "cumulative " in texts[1] and texts[1].count("20 core-h, 1000 GPU-h)") == 1
+
+
+def test_info_budget_separates_single_and_cumulative_limits():
+    from hpcport import messages
+
+    st = {"approval": True, "standing": {"limits": {
+        "core_hours": 5000, "gpu_hours": 100, "total_jobs": 500,
+        "total_core_hours": None, "total_gpu_hours": 1000}},
+        "used": {"jobs": 12, "core_hours": 0, "gpu_hours": 106.0}}
+    text = messages.budget_section(st)
+    assert "Per submission (one `submit` call): at most 5000 core-h, 100 GPU-h" in text
+    assert "(used / limit): 12 / 500 jobs, 0 / unlimited core-h, 106 / 1000 GPU-h" in text
+    assert "No standing budget" in messages.budget_section(dict(st, standing=None, used=None))
+    assert "Auto-approval" in messages.budget_section(dict(st, approval=False))
 
 
 def test_direct_grant_adjust_and_revoke(hpc_home, tmp_path):

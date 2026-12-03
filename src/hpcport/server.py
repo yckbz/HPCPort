@@ -350,21 +350,7 @@ def build_mcp(daemon) -> MCPServer:
                 proj, cwd=None if p else _ctx_cwd(ctx))
             if proj is not None:
                 daemon.waits.init_cursor(proj.name, s)
-                st = daemon.submits.status(proj.name)
-                if not st["approval"]:
-                    text += "\n## Compute budget\n- Auto-approval enabled.\n"
-                elif st["standing"]:
-                    lims = st["standing"]["limits"]
-                    used = st["used"] or {}
-                    text += (
-                        "\n## Standing budget\n"
-                        "- Used: %s jobs, %s core-h, %s GPU-h\n"
-                        "- Limits: %s\n"
-                        % (used.get("jobs", 0), messages.fmt_qty(used.get("core_hours", 0.0)),
-                           messages.fmt_qty(used.get("gpu_hours", 0.0)), json.dumps(lims))
-                    )
-                else:
-                    text += "\n## Compute budget\n- No standing budget active (Slurm submissions require approval).\n"
+                text += messages.budget_section(daemon.submits.status(proj.name))
             return text
 
         return await run_tool(ctx, "info", {}, fn, locked=True, needs_project=False)
