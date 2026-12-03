@@ -333,15 +333,16 @@ class GatewayService:
         return {"home": cached["home"],
                 "dirs": [(p, cached["real"].get(p), m) for p, m in cl.dirs]}
 
-    def _remote_path(self, project: str, cl, path: str,
-                     what: str = "remote_outside") -> tuple[str, str]:
+    def _remote_path(self, project: str, cl, path: str, what: str = "remote_outside",
+                     facts: dict | None = None) -> tuple[str, str]:
         """Normalize `path` (relative to the remote root), check by name that it
         lies in a project directory, and return it with its access by name.
+        `facts`: those of this request, when the caller has fetched them already.
 
         Write access is decided on the server with resolved symlinks only (by
         `_verify_remote_path` or the launcher), as for job submission."""
         full = posixpath.normpath(path if path.startswith("/") else posixpath.join(cl.root, path))
-        hits = [(p, rp, m) for p, rp, m in self.facts(project, cl)["dirs"]
+        hits = [(p, rp, m) for p, rp, m in (facts or self.facts(project, cl))["dirs"]
                 if remote_dirs.inside(p, full) or (rp and remote_dirs.inside(rp, full))]
         if not hits:
             raise GatewayError(what, path=path, root=cl.root, cluster=cl.name)
@@ -526,14 +527,15 @@ class GatewayService:
             raise GatewayError("bad_timeout_s", max=cl.exec_timeout_s, cluster=cluster)
         else:
             limit = int(timeout_s)
-        wd, wd_mode = self._remote_path(project, cl, cwd or cl.root, "bad_cwd")
+        # One lookup per request: it runs over SSH whenever a directory is missing.
+        facts = self.facts(project, cl)
+        wd, wd_mode = self._remote_path(project, cl, cwd or cl.root, "bad_cwd", facts)
         files = []
         for f in upload or ():
             lp = self._local_path(p, f)
             if not lp.exists():
                 raise GatewayError("bad_upload", path=f)
             files.append(str(lp))
-        facts = self.facts(project, cl)
 
         # Writable: only directories that resolved (not missing, not a link to /).
         # Read-only spellings stay protected either way.

@@ -469,3 +469,21 @@ def test_directory_resolving_to_filesystem_root_counts_as_unresolved(hpc_home, t
     d.permissions.wait_s = 0.05
     with pytest.raises(NeedsApproval):
         d.gateway.exec("p1", "hpc", "rm -rf %s/hpcport-test-missing" % slash)
+
+
+def test_exec_resolves_directories_once_per_request(hpc_home, tmp_path):
+    d, ex, _, _, scratch, _ = _setup(hpc_home, tmp_path)
+    d.settings.update_project("p1", {"clusters": {"hpc": {"extra_roots": [
+        {"path": str(scratch), "mode": "rw"},
+        {"path": str(tmp_path / "not-created-yet"), "mode": "rw"}]}}})
+    lookups = []
+    real_run = ex.run
+
+    def run(cmd, *a, **kw):
+        if cmd.startswith("printf 'HOME "):
+            lookups.append(cmd)
+        return real_run(cmd, *a, **kw)
+
+    ex.run = run
+    d.gateway.exec("p1", "hpc", "true")
+    assert len(lookups) == 1
