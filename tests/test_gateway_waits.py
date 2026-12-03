@@ -386,3 +386,14 @@ def test_background_limit_counts_starting_ops_and_precedes_approval(hpc_home, tm
         d.gateway.exec("p1", "bare1", "rm -rf /opt/elsewhere", background=True)
     assert exc2.value.code == "too_many_background"
     assert d.approvals.pending_count() == 0
+
+
+def test_oversized_transfer_asks_for_approval(hpc_home, tmp_path):
+    d, _, local_dir, _ = _setup_gateway(hpc_home, tmp_path)
+    d.settings.update_project("p1", {"gateway": {"transfer_max_gb": 0}})
+    d.permissions.wait_s = 0.05
+    (local_dir / "big.bin").write_bytes(b"x" * 1000)
+    with pytest.raises(NeedsApproval) as na:
+        d.gateway.transfer("p1", "big.bin", "bare1:big.bin")
+    row = d.approvals.get(na.value.answer["approval"])
+    assert "exceeds limit 0 GB" in row["summary"]

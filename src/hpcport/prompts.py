@@ -199,7 +199,7 @@ GATE_WHY = {
     "crontab": "modifying crontab",
     "remote": "connecting to another remote host via `{what}`",
     "killall": "killing processes by name via `{what}`",
-    "size": "transfer size {size:.2f} GB exceeds limit {limit:g} GB",
+    "size": "transfer size {size:.2f} GB exceeds limit {limit} GB",
 }
 
 SUBMIT_WHY = {
