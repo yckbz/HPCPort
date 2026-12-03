@@ -27,10 +27,10 @@ from .executor import Executor, TransportError
 
 log = logging.getLogger("hpcport.jobs")
 
-BATCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-PATTERN_RE = re.compile(r"^[A-Za-z0-9_.+*?\[\]/-]+$")
-NAME_RE = re.compile(r"^[A-Za-z0-9_.+/-]+$")
-ELEMENT_RE = re.compile(r"^(\d+)_(\d+)$")
+BATCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+PATTERN_RE = re.compile(r"^[A-Za-z0-9_.+*?\[\]/-]+\Z")
+NAME_RE = re.compile(r"^[A-Za-z0-9_.+/-]+\Z")
+ELEMENT_RE = re.compile(r"^(\d+)_(\d+)\Z")
 LOST_AFTER = 3
 SYNC_TIMEOUT = 30
 CANCEL_SETTLE = 3

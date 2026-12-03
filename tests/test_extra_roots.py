@@ -73,6 +73,7 @@ def test_extra_roots_parse_validate_and_serialize():
         [{"path": "/a/../b", "mode": "ro"}],
         [{"path": "/a//b", "mode": "ro"}],
         [{"path": "/a\nb", "mode": "ro"}],
+        [{"path": "/a\n", "mode": "ro"}],
         [{"path": "/my data", "mode": "ro"}],       # transfers cannot carry spaces
         [{"path": "/caf\u00e9", "mode": "ro"}],
         [{"path": "/work/p/sub", "mode": "ro"}],           # inside remote root
@@ -487,3 +488,10 @@ def test_exec_resolves_directories_once_per_request(hpc_home, tmp_path):
     ex.run = run
     d.gateway.exec("p1", "hpc", "true")
     assert len(lookups) == 1
+
+
+def test_names_and_paths_reject_a_trailing_newline():
+    from hpcport import jobs
+    for rx, ok in ((remote_dirs.SAFE_PATH, "/scratch/data"), (config.NAME_RE, "proj"),
+                   (jobs.BATCH_RE, "b001"), (jobs.PATTERN_RE, "run*.sh"), (jobs.NAME_RE, "a.sh")):
+        assert rx.match(ok) and not rx.match(ok + "\n"), rx.pattern

@@ -23,7 +23,7 @@ from pathlib import Path
 import yaml
 
 MISSING = object()
-PATTERN = re.compile(r"^(\d{4,})\.yaml$")
+PATTERN = re.compile(r"^(\d{4,})\.yaml\Z")
 _LOCKS: dict[str, list] = {}
 _LOCKS_GUARD = threading.Lock()
 

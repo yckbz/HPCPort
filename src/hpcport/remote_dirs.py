@@ -19,7 +19,7 @@ from typing import Iterable
 RW, RO = "rw", "ro"
 MODES = (RW, RO)
 # Characters remote paths may use in transfers and uploads (no shell or rsync quoting needed)
-SAFE_PATH = re.compile(r"^[A-Za-z0-9._/@%+=,-]+$")
+SAFE_PATH = re.compile(r"^[A-Za-z0-9._/@%+=,-]+\Z")
 
 
 def inside(base: str, path: str) -> bool:

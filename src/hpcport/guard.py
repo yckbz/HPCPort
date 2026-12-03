@@ -394,7 +394,7 @@ def commands(src: str, depth: int = 0) -> list[Command]:
 
 
 _UNSET = object()
-_DIR_INDEX_RE = re.compile(r"^[+-]\d+$")
+_DIR_INDEX_RE = re.compile(r"^[+-]\d+\Z")
 
 
 def _inside(base: str, path: str) -> bool:
