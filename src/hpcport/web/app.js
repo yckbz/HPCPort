@@ -2879,8 +2879,13 @@ function openExtraDirsModal(projectName, cluster) {
     wireRemove();
   };
   document.getElementById("dirs-cancel").onclick = closeModal;
-  document.getElementById("dirs-form").onsubmit = async (e) => {
+  const form = document.getElementById("dirs-form");
+  const save = form.querySelector('button[type="submit"]');
+  const backdrop = document.getElementById("modal-backdrop");
+  const showing = () => form.isConnected && !backdrop.classList.contains("hidden");
+  form.onsubmit = async (e) => {
     e.preventDefault();
+    if (save.disabled) return;
     const list = [];
     for (const row of rows.querySelectorAll("[data-dir-row]")) {
       const path = row.querySelector("[data-dir-path]").value.trim();
@@ -2891,6 +2896,9 @@ function openExtraDirsModal(projectName, cluster) {
       }
       list.push({ path, mode: row.querySelector("[data-dir-mode]").value });
     }
+    // Disabled until the request ends, so a double click cannot send the same
+    // base version twice and report its own save as a conflict.
+    save.disabled = true;
     try {
       await api(`/api/projects/${encodeURIComponent(projectName)}`, {
         method: "PATCH",
@@ -2900,16 +2908,28 @@ function openExtraDirsModal(projectName, cluster) {
           base_version: baseVersion,
         },
       });
-      closeModal();
+      if (showing()) closeModal();
       toast(i18n.t("savedToast"));
       await refreshAll();
     } catch (err) {
-      if (err.data?.code === "setting_stale") {
-        toast(i18n.t("extraDirsStale"), true);
+      if (err.data?.code !== "setting_stale") {
+        toast(err.message, true);
+        save.disabled = false;
+        return;
+      }
+      try {
         await refreshAll();
+      } catch (e2) {
+        toast(e2.message, true);
+      }
+      if (!showing()) return;
+      const fresh = ((state.snapshot && state.snapshot.projects) || []).find((x) => x.name === projectName);
+      if (fresh?.data?.clusters?.[cluster] && !isRetiredProject(projectName)) {
+        toast(i18n.t("extraDirsStale"), true);
         openExtraDirsModal(projectName, cluster);
       } else {
-        toast(err.message, true);
+        closeModal();
+        toast(i18n.t("extraDirsGone"), true);
       }
     }
   };
