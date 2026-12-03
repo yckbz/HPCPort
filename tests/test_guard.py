@@ -6,7 +6,7 @@ from hpcport import guard
 
 
 def _place():
-    return guard.place_for("/work/proj", "/real/work/proj", "/work/proj/exp1", "/home/alice")
+    return guard.place_for(["/work/proj", "/real/work/proj"], "/work/proj/exp1", "/home/alice")
 
 
 def test_slurm_rules_active_vs_bare_server():
@@ -43,7 +43,7 @@ def test_gateway_allow_overrides_ask_not_refuse():
 
 def test_cd_tracking_and_other_user_tilde():
     p = _place()  # root=/work/proj, cwd=/work/proj/exp1, home=/home/alice
-    p_root = guard.place_for("/work/proj", "/real/work/proj", "/work/proj", "/home/alice")
+    p_root = guard.place_for(["/work/proj", "/real/work/proj"], "/work/proj", "/home/alice")
 
     # Bypass attempts using cd / pushd / ~otheruser must be caught
     assert [f.rule for f in guard.check("cd / && rm -rf etc", p)] == ["outside"]
@@ -76,7 +76,7 @@ def test_cd_tracking_and_other_user_tilde():
 
 
 def test_subshell_pipeline_cmdsubst_and_env_wrappers():
-    p = guard.place_for("/work/proj", "/work/proj", "/work/proj", "/home/alice")
+    p = guard.place_for(["/work/proj"], "/work/proj", "/home/alice")
 
     # Subshells must not leak cwd outward or allow cd back inside to mask outer cwd
     assert guard.check("(cd / && ls) && rm -rf ./tmp_out", p) == []
@@ -115,3 +115,34 @@ def test_subshell_pipeline_cmdsubst_and_env_wrappers():
     assert [(f.rule, f.what) for f in guard.check("env -S '-C / rm -rf etc'", p)] == [
         ("outside", "etc")
     ]
+
+
+def test_writable_directories_and_home_stay_protected():
+    p = guard.place_for(["/work/p", "/scratch/u"], "/work/p", "/home/alice", ("/cache",))
+    assert guard.check("rm -rf /scratch/u/run1 /cache/x /tmp/x", p) == []
+    # Read-only and unlisted directories are outside the writable ones
+    assert [f.rule for f in guard.check("rm -rf /share/data/x", p)] == ["outside"]
+    # No writable directory may be removed or moved as a whole
+    for target in ("/scratch/u", "/cache", "/tmp", "/work/p"):
+        assert [f.rule for f in guard.check("rm -rf %s" % target, p)] == ["root"], target
+    assert guard.check("rm -rf /scratch/u/*", p) == []
+
+    # A writable directory containing the home still protects home startup files
+    ph = guard.place_for(["/home/alice"], "/home/alice/proj", "/home/alice")
+    assert [f.rule for f in guard.check("echo x >> ~/.bashrc", ph)] == ["startup"]
+    assert [f.rule for f in guard.check("cp key ~/.ssh/authorized_keys", ph)] == ["startup"]
+    assert [f.rule for f in guard.check("rm -rf ~", ph)] == ["root"]
+    assert guard.check("echo x >> ~/proj/.bashrc", ph) == []
+    assert guard.check("rm -rf ~/proj/tmp", ph) == []
+
+
+def test_parents_of_protected_directories_are_protected():
+    p = guard.place_for(["/data", "/data/proj/run"], "/data", "/home/a")
+    for c in ("rm -rf /data/proj", "cd /data && rm -rf proj", "rm -rf ./*", "rm -rf pr*",
+              "mv /data/proj /data/old"):
+        assert [f.rule for f in guard.check(c, p)] == ["root"], c
+    assert guard.check("rm -rf /data/proj/run/* /data/other /data/proj/notes", p) == []
+    # Preset extra_paths containing the remote root
+    pe = guard.place_for(["/work/proj"], "/work/proj", "/home/a", ("/work",))
+    assert [f.rule for f in guard.check("rm -rf /work/*", pe)] == ["root"]
+    assert guard.check("rm -rf /work/cache/*", pe) == []

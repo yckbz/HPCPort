@@ -512,7 +512,7 @@ class GatewayService:
         facts = self.facts(project, cluster)
         found = guard.check(
             command,
-            guard.place_for(cl.root, facts["real"], wd, facts["home"], cl.extra_paths),
+            guard.place_for([cl.root, facts["real"]], wd, facts["home"], cl.extra_paths),
             cl.gateway_allow,
             scheduler=cl.scheduler,
         )

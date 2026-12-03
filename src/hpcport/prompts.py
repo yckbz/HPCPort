@@ -193,8 +193,8 @@ GATE_REFUSED = "Operation denied by the user (approval #{approval}: {reasons}).{
 GATE_WHY = {
     "scheduler": "`{what}` is not allowed in `remote_exec` on a Slurm cluster (use `submit`)",
     "scancel": "cancelling Slurm jobs via `{what}`",
-    "outside": "destructive file operation outside remote root (`{what}`)",
-    "root": "destructive operation targeting the remote root itself (`{what}`)",
+    "outside": "destructive file operation outside the project's writable directories (`{what}`)",
+    "root": "destructive operation on a protected directory or one of its parents (`{what}`)",
     "startup": "modifying shell startup file or `~/.ssh` (`{what}`)",
     "crontab": "modifying crontab",
     "remote": "connecting to another remote host via `{what}`",

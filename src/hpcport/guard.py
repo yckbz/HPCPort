@@ -78,10 +78,10 @@ class Finding:
 
 @dataclass(frozen=True)
 class Place:
-    roots: tuple[str, ...]
+    roots: tuple[str, ...]              # writable project directories (configured and resolved)
     cwd: str
     home: str | None = None
-    extra: tuple[str, ...] = ()
+    extra: tuple[str, ...] = ()         # preset extra_paths (e.g. shared caches)
 
 
 def _closing(src: str, i: int) -> int:
@@ -473,16 +473,30 @@ def locate(word: Word, place: Place, moved: bool = False, cwd=_UNSET) -> tuple[s
             return "outside", word.text
         fixed = posixpath.join(cur_cwd, fixed)
     path = posixpath.normpath(fixed)
-    if whole and any(path == r.rstrip("/") for r in place.roots):
-        return "root", path
     if any(_inside(b, path) for b in place.roots + SHARED + place.extra) or path == "/dev/null":
+        # A protected directory may not be removed or moved, neither by name nor
+        # through one of its parents (`rm -rf <parent>`, `rm -rf <parent>/*`); a
+        # glob directly inside it only clears its contents.
+        if any(_inside(path, r) and (whole or path != r) for r in _protected(place)):
+            return "root", path
         return "inside", path
     return ("outside" if plain else "unknown"), path
+
+
+def _protected(place: Place) -> tuple[str, ...]:
+    """Directories that may be written into but never removed or moved as a whole."""
+    return place.roots + place.extra + SHARED + ((place.home,) if place.home else ())
 
 
 def _startup(path: str) -> bool:
     parts = path.split("/")
     return parts[-1] in STARTUP_FILES or ".ssh" in parts
+
+
+def _home_config(path: str, home: str | None) -> bool:
+    """True for a startup file or ~/.ssh entry of the home directory itself, which
+    stays protected even when a writable project directory contains the home."""
+    return bool(home) and (posixpath.dirname(path) == home or _inside(home + "/.ssh", path))
 
 
 def check(command: str, place: Place, allow=(), scheduler: str = "slurm") -> list[Finding]:
@@ -505,7 +519,7 @@ def check(command: str, place: Place, allow=(), scheduler: str = "slurm") -> lis
             eff_cwd = cur_cwd if cwd_override is _UNSET else cwd_override
             for a in words:
                 where, path = locate(a, place, cwd=eff_cwd)
-                if where == "outside" and _startup(path):
+                if _startup(path) and (where == "outside" or _home_config(path, place.home)):
                     add("startup", a.text)
                 elif startup_only:
                     continue
@@ -607,7 +621,8 @@ def check(command: str, place: Place, allow=(), scheduler: str = "slurm") -> lis
     return found
 
 
-def place_for(root: str, real_root: str | None, cwd: str, home: str | None, extra=()) -> Place:
-    roots = tuple(dict.fromkeys(r.rstrip("/") or "/" for r in (root, real_root) if r))
-    return Place(roots=roots, cwd=cwd, home=(home or "").rstrip("/") or None,
+def place_for(roots, cwd: str, home: str | None, extra=()) -> Place:
+    """`roots`: writable project directories, both as configured and as resolved."""
+    kept = tuple(dict.fromkeys(r.rstrip("/") for r in roots if r and r.rstrip("/")))
+    return Place(roots=kept, cwd=cwd, home=(home or "").rstrip("/") or None,
                  extra=tuple(os.path.normpath(e) for e in extra))
