@@ -82,6 +82,7 @@ class Place:
     cwd: str
     home: str | None = None
     extra: tuple[str, ...] = ()         # preset extra_paths (e.g. shared caches)
+    readonly: tuple[str, ...] = ()      # read-only project directories (configured and resolved)
 
 
 def _closing(src: str, i: int) -> int:
@@ -473,7 +474,7 @@ def locate(word: Word, place: Place, moved: bool = False, cwd=_UNSET) -> tuple[s
             return "outside", word.text
         fixed = posixpath.join(cur_cwd, fixed)
     path = posixpath.normpath(fixed)
-    if any(_inside(b, path) for b in place.roots + SHARED + place.extra) or path == "/dev/null":
+    if _writable(path, place) or path == "/dev/null":
         # A protected directory may not be removed or moved, neither by name nor
         # through one of its parents (`rm -rf <parent>`, `rm -rf <parent>/*`); a
         # glob directly inside it only clears its contents.
@@ -483,9 +484,20 @@ def locate(word: Word, place: Place, moved: bool = False, cwd=_UNSET) -> tuple[s
     return ("outside" if plain else "unknown"), path
 
 
+def _writable(path: str, place: Place) -> bool:
+    """Inside a read-write project directory, or inside a shared or preset directory
+    unless a read-only project directory within it holds the path."""
+    if any(_inside(b, path) for b in place.roots):
+        return True
+    shared = max((len(b) for b in SHARED + place.extra if _inside(b, path)), default=-1)
+    return shared > max((len(b) for b in place.readonly if _inside(b, path)), default=-1)
+
+
 def _protected(place: Place) -> tuple[str, ...]:
-    """Directories that may be written into but never removed or moved as a whole."""
-    return place.roots + place.extra + SHARED + ((place.home,) if place.home else ())
+    """Directories that may never be removed or moved as a whole: those that may be
+    written into, plus the read-only ones, which a writable parent may contain."""
+    return (place.roots + place.extra + SHARED + place.readonly
+            + ((place.home,) if place.home else ()))
 
 
 def _startup(path: str) -> bool:
@@ -621,8 +633,10 @@ def check(command: str, place: Place, allow=(), scheduler: str = "slurm") -> lis
     return found
 
 
-def place_for(roots, cwd: str, home: str | None, extra=()) -> Place:
-    """`roots`: writable project directories, both as configured and as resolved."""
-    kept = tuple(dict.fromkeys(r.rstrip("/") for r in roots if r and r.rstrip("/")))
-    return Place(roots=kept, cwd=cwd, home=(home or "").rstrip("/") or None,
-                 extra=tuple(os.path.normpath(e) for e in extra))
+def place_for(roots, cwd: str, home: str | None, extra=(), readonly=()) -> Place:
+    """`roots` / `readonly`: read-write / read-only project directories, both as
+    configured and as resolved."""
+    def kept(dirs):
+        return tuple(dict.fromkeys(r.rstrip("/") for r in dirs if r and r.rstrip("/")))
+    return Place(roots=kept(roots), cwd=cwd, home=(home or "").rstrip("/") or None,
+                 extra=tuple(os.path.normpath(e) for e in extra), readonly=kept(readonly))

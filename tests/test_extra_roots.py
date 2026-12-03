@@ -427,3 +427,11 @@ def test_duplicate_detection_with_alias_nested_in_read_only_dir(hpc_home, tmp_pa
         d.jobs.submit("p1", "hpc", str(scratch), ["s.sh"], desc="b", wait_s=0)
     assert e.value.code == "duplicate"
 
+
+def test_read_only_dir_under_shared_tmp_needs_approval_to_delete(hpc_home, tmp_path):
+    # pytest's tmp_path lies under /tmp, which guard treats as shared and writable
+    d, _, _, _, _, share = _setup(hpc_home, tmp_path)
+    d.permissions.wait_s = 0.05
+    with pytest.raises(NeedsApproval):
+        d.gateway.exec("p1", "hpc", "rm -f %s/data.txt" % share)
+    assert (share / "data.txt").exists()

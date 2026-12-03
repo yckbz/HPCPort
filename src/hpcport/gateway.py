@@ -534,12 +534,14 @@ class GatewayService:
                 raise GatewayError("bad_upload", path=f)
             files.append(str(lp))
         facts = self.facts(project, cl)
+
+        def spelled(mode):
+            return [d for path, rp, m in facts["dirs"] if m == mode for d in (path, rp)]
+
         found = guard.check(
             command,
-            guard.place_for(
-                [d for p, rp, m in facts["dirs"] if m == remote_dirs.RW for d in (p, rp)],
-                wd, facts["home"], cl.extra_paths,
-            ),
+            guard.place_for(spelled(remote_dirs.RW), wd, facts["home"], cl.extra_paths,
+                            spelled(remote_dirs.RO)),
             cl.gateway_allow,
             scheduler=cl.scheduler,
         )

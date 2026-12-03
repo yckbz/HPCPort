@@ -146,3 +146,18 @@ def test_parents_of_protected_directories_are_protected():
     pe = guard.place_for(["/work/proj"], "/work/proj", "/home/a", ("/work",))
     assert [f.rule for f in guard.check("rm -rf /work/*", pe)] == ["root"]
     assert guard.check("rm -rf /work/cache/*", pe) == []
+
+
+def test_read_only_directories_inside_shared_or_preset_paths():
+    p = guard.place_for(["/work/p"], "/work/p", "/home/a", ("/grp", "/grp/data/tmp"),
+                        ("/tmp/ds", "/grp/data", "/real/ds"))
+    for c in ("rm -rf /tmp/ds/x", "rm -rf /grp/data/y", "rm -rf /tmp/ds", "rm -rf /real/ds/z"):
+        assert [f.rule for f in guard.check(c, p)] == ["outside"], c
+    # A writable parent may not be cleared wholesale over a read-only directory
+    for c in ("rm -rf /tmp/*", "rm -rf /grp/*"):
+        assert [f.rule for f in guard.check(c, p)] == ["root"], c
+    # Elsewhere in the shared paths, and in a preset path nested deeper, nothing changes
+    assert guard.check("rm -rf /tmp/other /grp/cache/x /grp/data/tmp/x /tmp/ds2", p) == []
+    # A read-write project directory wins over a read-only one containing it
+    pw = guard.place_for(["/tmp/ds/out"], "/work/p", "/home/a", (), ("/tmp/ds",))
+    assert guard.check("rm -rf /tmp/ds/out/x", pw) == []
