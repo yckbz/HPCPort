@@ -287,6 +287,7 @@ ERRORS = {
     "empty_changes": "`changes` must be a non-empty mapping of preset fields.",
     "no_effect": "The proposed changes match the current approved preset (no effective change).",
     "unknown_setting": "Unknown setting `{key}`.",
+    "setting_stale": "Setting `{key}` changed after it was loaded; reload it and try again.",
     "undecided_file_edit": "Setting `{key}` has an undecided disk edit (proposal #{proposal}); resolve it first.",
     "preset_exists": "Server preset `{cluster}` already exists.",
     "preset_in_use": "Server preset `{cluster}` is still attached to project(s): {projects}. Detach it first.",

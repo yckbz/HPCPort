@@ -276,12 +276,17 @@ class SettingsService:
         self.on_project_changed(name, old, None)
         self.on_change()
 
-    def update_project(self, name: str, patch: dict, note: str = "") -> dict:
+    def update_project(self, name: str, patch: dict, note: str = "",
+                       base_version: int | None = None) -> dict:
+        """Apply a user patch; with `base_version`, refuse it if the project
+        changed since that version was loaded (an editor opened earlier would
+        otherwise silently undo the newer change)."""
         if name not in self.projects:
             raise SettingError("unknown_project", project=name)
-        return self._apply_user_change("%s:%s" % (PROJECT, name), patch, note)
+        return self._apply_user_change("%s:%s" % (PROJECT, name), patch, note, base_version)
 
-    def _apply_user_change(self, key: str, patch: dict, note: str = "") -> dict:
+    def _apply_user_change(self, key: str, patch: dict, note: str = "",
+                           base_version: int | None = None) -> dict:
         kind, name, vf = self._vf_and_kind(key)
         pending_det = self.db.one(
             "SELECT id FROM proposals WHERE doc = ? AND origin = 'detected' AND state = 'pending'",
@@ -293,6 +298,8 @@ class SettingsService:
             cur = vf.latest()
             if cur is None:
                 raise SettingError("unknown_setting", key=key)
+            if base_version is not None and cur[0] != base_version:
+                raise SettingError("setting_stale", key=key)
             old_data = versions.load(cur[1])
             new_data = versions.apply(
                 old_data, patch, keep_none=lambda p: self._keep_none(kind, p),

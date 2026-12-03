@@ -735,8 +735,11 @@ def build_app(daemon, start_loop: bool = True) -> Starlette:
         changes = d.get("changes") if isinstance(d.get("changes"), dict) else d
         if not changes:
             return fail(400, "changes mapping is required")
+        base = d.get("base_version") if "changes" in d else None
+        if base is not None and (not isinstance(base, int) or isinstance(base, bool)):
+            return fail(400, "base_version must be an integer")
         return JSONResponse(await locked(daemon.settings.update_project, name, changes,
-                                         d.get("note") or ""))
+                                         d.get("note") or "", base))
 
     async def project_retirement_preview(request):
         name = request.path_params["name"]

@@ -376,6 +376,23 @@ def test_config_change_during_resolution_does_not_leave_old_modes(hpc_home, tmp_
     assert (scratch / "keep.txt").exists()
 
 
+def test_stale_project_edit_is_refused(hpc_home, tmp_path):
+    from hpcport.settings import SettingError
+
+    d, _, _, _, scratch, _ = _setup(hpc_home, tmp_path)
+    loaded = d.settings.project_status("p1")["version"]
+    # Another window revokes the read-write directory
+    d.settings.update_project("p1", {"clusters": {"hpc": {"extra_roots": None}}})
+    stale = {"clusters": {"hpc": {"extra_roots": [{"path": str(scratch), "mode": "rw"}]}}}
+    with pytest.raises(SettingError) as e:
+        d.settings.update_project("p1", stale, base_version=loaded)
+    assert e.value.code == "setting_stale"
+    assert d.projects["p1"].clusters["hpc"].extra_roots == ()
+    current = d.settings.project_status("p1")["version"]
+    d.settings.update_project("p1", stale, base_version=current)
+    assert d.projects["p1"].clusters["hpc"].extra_roots[0].path == str(scratch)
+
+
 def test_duplicate_detection_survives_reordered_aliases(hpc_home, tmp_path):
     d, _, _, _, scratch, _ = _setup(hpc_home, tmp_path)
     alias = tmp_path / "alias"

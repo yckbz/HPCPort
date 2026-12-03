@@ -1421,3 +1421,26 @@ def test_hpcport_command_never_relies_on_path(tmp_path, monkeypatch):
     monkeypatch.setattr(server.shutil, "which", lambda name: str(other))
     assert server._hpcport_command() == [str(script)]
     assert all(Path(p).is_absolute() for p in server._hpcport_command()[:1])
+
+
+def test_project_patch_refuses_stale_base_version(hpc_home, tmp_path):
+    d, _, app, _, remote, _ = _make_app(hpc_home, tmp_path)
+    auth = {"Authorization": "Bearer secret-cli-token"}
+    dirs = {"clusters": {"bare1": {"extra_roots": [{"path": str(remote), "mode": "ro"}]}}}
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        loaded = client.get("/api/projects/demo", headers=auth).json()["version"]
+        r = client.patch("/api/projects/demo", headers=auth,
+                         json={"changes": {"wake": {"timeout_h": 12}}})
+        assert r.status_code == 200
+        r = client.patch("/api/projects/demo", headers=auth,
+                         json={"changes": dirs, "base_version": loaded})
+        assert r.status_code == 400 and r.json()["code"] == "setting_stale"
+        assert d.projects["demo"].clusters["bare1"].extra_roots == ()
+        r = client.patch("/api/projects/demo", headers=auth,
+                         json={"changes": dirs, "base_version": True})
+        assert r.status_code == 400
+        current = client.get("/api/projects/demo", headers=auth).json()["version"]
+        r = client.patch("/api/projects/demo", headers=auth,
+                         json={"changes": dirs, "base_version": current})
+        assert r.status_code == 200
+        assert d.projects["demo"].clusters["bare1"].extra_roots[0].mode == "ro"
