@@ -64,11 +64,17 @@ def parse_resolved(out: str, n: int) -> list[str | None]:
 
 def real_path(dirs: Iterable[tuple[str, str | None]], path: str) -> str | None:
     """Inverse of `shown_path`: the resolved location of a configured spelling,
-    or None when no resolved directory is spelled as its prefix."""
-    for base, real in dirs:
-        if real and inside(base, path):
-            return real if path == base.rstrip("/") else real.rstrip("/") + path[len(base.rstrip("/")):]
-    return None
+    or None when no resolved directory is spelled as its prefix.
+
+    The deepest such directory wins: a shown path is a directory's spelling plus
+    a part free of symlinks, so a deeper prefix resolves to the same place, while
+    a shallower one may skip a symlink (an alias configured inside another
+    directory) and point elsewhere."""
+    hits = [(base.rstrip("/"), real) for base, real in dirs if real and inside(base, path)]
+    if not hits:
+        return None
+    base, real = max(hits, key=lambda h: len(h[0]))
+    return real if path == base else real.rstrip("/") + path[len(base):]
 
 
 def shown_path(dirs: Iterable[tuple[str, str | None]], path: str) -> str:

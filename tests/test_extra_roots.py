@@ -408,3 +408,22 @@ def test_duplicate_detection_survives_reordered_aliases(hpc_home, tmp_path):
     # A different directory with the same script name is not a duplicate
     _write_script(scratch / "other" / "s.sh", partition="debug")
     assert d.jobs.submit("p1", "hpc", str(scratch / "other"), ["s.sh"], desc="c", wait_s=0)["n"] == 1
+
+
+def test_duplicate_detection_with_alias_nested_in_read_only_dir(hpc_home, tmp_path):
+    d, _, _, _, scratch, _ = _setup(hpc_home, tmp_path)
+    shelf = tmp_path / "shelf"
+    shelf.mkdir()
+    (shelf / "proj").symlink_to(scratch)
+    a = {"path": str(scratch), "mode": "rw"}
+    s = {"path": str(shelf), "mode": "ro"}
+    b = {"path": str(shelf / "proj"), "mode": "rw"}
+    d.settings.update_project("p1", {"clusters": {"hpc": {"extra_roots": [b, a, s]}}})
+    _write_script(scratch / "s.sh", partition="debug")
+    d.jobs.submit("p1", "hpc", str(scratch), ["s.sh"], desc="a", wait_s=0)
+    # The job is recorded under the alias; the read-only parent now comes first
+    d.settings.update_project("p1", {"clusters": {"hpc": {"extra_roots": [s, a, b]}}})
+    with pytest.raises(JobError) as e:
+        d.jobs.submit("p1", "hpc", str(scratch), ["s.sh"], desc="b", wait_s=0)
+    assert e.value.code == "duplicate"
+
