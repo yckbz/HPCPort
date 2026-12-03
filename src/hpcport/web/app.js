@@ -1523,7 +1523,7 @@ function renderJobs() {
         <strong>${esc(i18n.t("unregBannerTitle"))}</strong>
         <div class="text-sm" style="margin-top:4px">${esc(i18n.t("unregBannerDesc"))}</div>
         <div class="mono text-xs" style="margin-top:6px">
-          ${unreg.map((u) => `${esc(u.cluster)}:${esc(u.slurm_id)} (${esc(u.workdir || "-")})`).join("  |  ")}
+          ${unreg.map((u) => `${esc(u.cluster)}:${esc(u.slurm_id)} (${esc(u.workdir || "-")})${u.project ? "" : ` ${esc(i18n.t("unregUnknownProject"))}`}`).join("  |  ")}
         </div>
       </div>
     `;
@@ -2226,6 +2226,13 @@ function renderSettings() {
     };
   });
 
+  el.querySelectorAll("[data-edit-dirs]").forEach((btn) => {
+    btn.onclick = () => {
+      const [proj, cluster] = btn.dataset.editDirs.split("::");
+      openExtraDirsModal(proj, cluster);
+    };
+  });
+
   el.querySelectorAll("[data-snippet-tab]").forEach((btn) => {
     btn.onclick = () => {
       const [proj, agent] = btn.dataset.snippetTab.split("::");
@@ -2353,12 +2360,16 @@ function renderProjectCard(p) {
         ${!cnames.length ? `<div class="muted text-xs">${esc(i18n.t("noAttachedServers"))}</div>` : `
           <div class="flex-row" style="gap:8px">
             ${cnames.map((cn) => `
-              <div class="metric-chip" style="min-width:auto">
+              <div class="metric-chip" style="min-width:auto;display:flex;flex-direction:column;gap:2px">
                 <div class="flex-between" style="gap:8px">
                   <span class="k">${esc(cn)}${clusters[cn].max_jobs ? ` (max ${clusters[cn].max_jobs})` : ""}</span>
                   <button type="button" class="btn btn-danger btn-xs" style="padding:1px 6px;font-size:11px" data-detach-cluster="${esc(p.name)}::${esc(cn)}">${esc(i18n.t("detachBtn"))}</button>
                 </div>
                 <span class="mono text-xs">${esc(clusters[cn].root)}</span>
+                ${(clusters[cn].extra_roots || []).map((x) => `
+                  <span class="mono text-xs">+ ${esc(x.path)} <span class="pill ${x.mode === "rw" ? "pill-blue" : "pill-gray"}">${esc(i18n.t(x.mode === "rw" ? "dirModeRw" : "dirModeRo"))}</span></span>
+                `).join("")}
+                <button type="button" class="btn btn-subtle btn-xs" style="align-self:flex-start;margin-top:4px" data-edit-dirs="${esc(p.name)}::${esc(cn)}">${esc(i18n.t("extraDirsEdit"))}</button>
               </div>
             `).join("")}
           </div>
@@ -2824,6 +2835,82 @@ function openAttachModal(projectName) {
       await refreshAll();
     } catch (err) {
       toast(err.message, true);
+    }
+  };
+}
+
+function extraDirRow(path = "", mode = "rw") {
+  return `
+    <div class="flex-row" data-dir-row style="gap:6px;margin-bottom:6px">
+      <input type="text" class="mono" data-dir-path value="${esc(path)}" placeholder="/scratch/alice/data" style="flex:1" />
+      <select data-dir-mode>
+        <option value="rw"${mode === "rw" ? " selected" : ""}>${esc(i18n.t("dirModeRw"))}</option>
+        <option value="ro"${mode === "ro" ? " selected" : ""}>${esc(i18n.t("dirModeRo"))}</option>
+      </select>
+      <button type="button" class="btn btn-danger btn-xs" data-dir-remove>${esc(i18n.t("extraDirsRemove"))}</button>
+    </div>`;
+}
+
+function openExtraDirsModal(projectName, cluster) {
+  const proj = ((state.snapshot && state.snapshot.projects) || []).find((p) => p.name === projectName);
+  const spec = (proj && proj.data && proj.data.clusters && proj.data.clusters[cluster]) || {};
+  const current = spec.extra_roots || [];
+  // Saving is refused if the project changed after this version was loaded,
+  // so a form left open cannot undo a newer change (e.g. a revoked directory).
+  const baseVersion = proj ? proj.version : null;
+  openModal(i18n.t("extraDirsTitle", { cluster, project: projectName }), `
+    <form id="dirs-form">
+      <p class="muted text-sm" style="margin-top:0">${esc(i18n.t("extraDirsDesc", { root: spec.root || "-" }))}</p>
+      <div id="dirs-rows">${current.map((x) => extraDirRow(x.path, x.mode)).join("")}</div>
+      <button type="button" class="btn btn-soft btn-sm" id="dirs-add">+ ${esc(i18n.t("extraDirsAdd"))}</button>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline btn-sm" id="dirs-cancel">${esc(i18n.t("cancelBtn"))}</button>
+        <button type="submit" class="btn btn-primary btn-sm">${esc(i18n.t("saveChanges"))}</button>
+      </div>
+    </form>
+  `);
+  const rows = document.getElementById("dirs-rows");
+  const wireRemove = () => rows.querySelectorAll("[data-dir-remove]").forEach((b) => {
+    b.onclick = () => b.closest("[data-dir-row]").remove();
+  });
+  wireRemove();
+  document.getElementById("dirs-add").onclick = () => {
+    rows.insertAdjacentHTML("beforeend", extraDirRow());
+    wireRemove();
+  };
+  document.getElementById("dirs-cancel").onclick = closeModal;
+  document.getElementById("dirs-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const list = [];
+    for (const row of rows.querySelectorAll("[data-dir-row]")) {
+      const path = row.querySelector("[data-dir-path]").value.trim();
+      if (!path) continue;
+      if (!path.startsWith("/")) {
+        toast(i18n.t("extraDirsAbsolute", { path }), true);
+        return;
+      }
+      list.push({ path, mode: row.querySelector("[data-dir-mode]").value });
+    }
+    try {
+      await api(`/api/projects/${encodeURIComponent(projectName)}`, {
+        method: "PATCH",
+        body: {
+          changes: { clusters: { [cluster]: { extra_roots: list.length ? list : null } } },
+          note: "extra directories updated via web ui",
+          base_version: baseVersion,
+        },
+      });
+      closeModal();
+      toast(i18n.t("savedToast"));
+      await refreshAll();
+    } catch (err) {
+      if (err.data?.code === "setting_stale") {
+        toast(i18n.t("extraDirsStale"), true);
+        await refreshAll();
+        openExtraDirsModal(projectName, cluster);
+      } else {
+        toast(err.message, true);
+      }
     }
   };
 }
