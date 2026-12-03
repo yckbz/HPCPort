@@ -435,3 +435,23 @@ def test_read_only_dir_under_shared_tmp_needs_approval_to_delete(hpc_home, tmp_p
     with pytest.raises(NeedsApproval):
         d.gateway.exec("p1", "hpc", "rm -f %s/data.txt" % share)
     assert (share / "data.txt").exists()
+
+
+def test_workdir_is_spelled_through_a_read_write_directory(hpc_home, tmp_path):
+    d, _, _, _, _, _ = _setup(hpc_home, tmp_path)
+    store = tmp_path / "store"
+    (store / "mine").mkdir(parents=True)
+    (tmp_path / "share_link").symlink_to(store)
+    (tmp_path / "mine").symlink_to(store / "mine")
+    ro = {"path": str(tmp_path / "share_link"), "mode": "ro"}
+    rw = {"path": str(tmp_path / "mine"), "mode": "rw"}
+    d.settings.update_project("p1", {"clusters": {"hpc": {"extra_roots": [ro, rw]}}})
+    _write_script(store / "mine" / "run1" / "s.sh", partition="debug")
+    run1 = str(tmp_path / "mine" / "run1")
+    d.jobs.submit("p1", "hpc", run1, ["s.sh"], desc="a", wait_s=0)
+    assert [r["workdir"] for r in d.db.all("SELECT workdir FROM jobs")] == [run1]
+    # Dropping the read-only alias keeps the duplicate check working
+    d.settings.update_project("p1", {"clusters": {"hpc": {"extra_roots": [rw]}}})
+    with pytest.raises(JobError) as e:
+        d.jobs.submit("p1", "hpc", run1, ["s.sh"], desc="b", wait_s=0)
+    assert e.value.code == "duplicate"

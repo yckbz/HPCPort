@@ -493,7 +493,10 @@ class JobService:
             if real[0] is None:
                 raise JobError("no_root", cluster=cl.name, root=cl.root)
             raise JobError("workdir_outside", path=workdir, cluster=cl.name, root=cl.root)
-        shown = remote_dirs.shown_path(zip(paths, real), wd)
+        # Spell the workdir through a read-write directory (it lies in one), never
+        # through a read-only alias of the same place.
+        shown = remote_dirs.shown_path(
+            [(path, rp) for (path, m), rp in zip(cl.dirs, real) if m == remote_dirs.RW], wd)
         bad = [f for f in files if not NAME_RE.match(f)]
         if missing or bad or not files:
             raise JobError("missing_scripts", workdir=shown, scripts=", ".join(missing + bad))
