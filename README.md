@@ -16,7 +16,7 @@ Instead of giving an agent raw, unguarded SSH access or polling loops, HPCPort p
 
 - **One global daemon for all projects**: Listens on `127.0.0.1:8765`, stores all presets, projects, SQLite state, and YAML version history cleanly under `~/.hpcport/` — zero clutter inside your code repositories.
 - **Slurm clusters & bare SSH servers**: Full `sbatch`/`squeue`/`sacct` batch lifecycle on Slurm clusters (`scheduler: slurm`) plus detached background execution (`remote_exec(..., background=True)`) on standard GPU/CPU servers without Slurm (`scheduler: none`).
-- **Workspace & command safety guardrails**: Restricts `submit` workdirs, `remote_exec` working directories, and `transfer` endpoints to each project's remote `root`, scans commands before execution (`guard.py`) to refuse stray Slurm calls and require approval for destructive out-of-root or risky shell commands, and enforces per-project concurrency limits (`max_jobs`) and standing compute budgets (`core_hours`, `gpu_hours`, `total_jobs`). Commands execute under your SSH user with zero cluster-side installation (anti-mistake guardrail, not an OS/container sandbox).
+- **Workspace & command safety guardrails**: Restricts `submit` workdirs, `remote_exec` working directories, and `transfer` endpoints to each project's remote `root` plus optional per-project extra directories (read-write, or read-only for reading and transfer sources only), scans commands before execution (`guard.py`) to refuse stray Slurm calls and require approval for destructive out-of-root or risky shell commands, and enforces per-project concurrency limits (`max_jobs`) and standing compute budgets (`core_hours`, `gpu_hours`, `total_jobs`). Commands execute under your SSH user with zero cluster-side installation (anti-mistake guardrail, not an OS/container sandbox).
 - **Anti-self-approval local Web UI**: Modern, Apple-minimalist light/dark dashboard with **EN / 中文** toggle. Agents can open the dashboard for you (`open_dashboard`), but authentication uses an in-memory secret and single-use 60-second browser exchange codes that are never exposed to the agent — plus optional `web_only_approval` lock and 6-digit PIN unlock for headless SSH port forwarding.
 - **Smart waiting without brittle push hacks**:
   - Protocol-level **MCP Tasks (`io.modelcontextprotocol/tasks`)** support for Tasks-capable clients (e.g. Claude Code).
@@ -194,7 +194,7 @@ Example stdio config (works across projects automatically via `cwd`; replace the
 | Tool | Purpose |
 |---|---|
 | `info` | Inspect the current project's attached compute servers, remote roots, partitions, usage guides, and standing budget |
-| `remote_exec` | Run shell commands inside a project's remote `root` (with guard checks & `background=True` support for bare SSH tasks) |
+| `remote_exec` | Run shell commands inside a project's remote `root` or extra directories (with guard checks & `background=True` support for bare SSH tasks) |
 | `transfer` | Transfer files/directories between local workspace and remote server via `rsync` (size-gated) |
 | `remote_stop` | Stop a running background exec or transfer operation (`op:<id>`) |
 | `submit` | Validate `#SBATCH` headers, estimate core/GPU-hours, enforce budget approvals, and submit Slurm batches |
@@ -211,7 +211,7 @@ Example stdio config (works across projects automatically via `cwd`; replace the
 - **Data directory**: Everything lives under `~/.hpcport/` (override with `HPCPORT_HOME`):
   - `config.yaml` — global port, `auto_open_dashboard`, `web_only_approval`, UI language
   - `clusters/<name>.yaml` — shared compute server presets (with `clusters/history/<name>/` versions)
-  - `projects/<name>.yaml` — per-project remote roots, `max_jobs` overrides, and policies (with `projects/history/<name>/` versions)
+  - `projects/<name>.yaml` — per-project remote roots, extra directories (`extra_roots`), `max_jobs` overrides, and policies (with `projects/history/<name>/` versions)
   - `state.db` — SQLite WAL state for batches, jobs, background ops, approvals, waits, notices, and audit log
 - **Anti-self-approval**: Web cookies are minted only via an in-memory daemon secret redeemed through a 60s single-use browser redirect (`/auth/exchange?code=...`) or the 6-digit pairing PIN. All mutating Web endpoints require `X-HPCPort-UI: 1` (CSRF protection), and enabling `web_only_approval` in Settings disables CLI approvals, CLI policy edits, and `hpcport pin` completely.
 - **Threat model**: HPCPort requires zero cluster-side installation and executes remote commands under your normal SSH account. It prevents accidental LLM mistakes, out-of-root deletions, stray Slurm submissions, and unapproved compute spend; it is not an OS/container sandbox against adversarial code running under the same OS user.

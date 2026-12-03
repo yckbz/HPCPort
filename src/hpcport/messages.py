@@ -66,6 +66,9 @@ def cluster_line(cl) -> str:
         line = P.CLUSTER_LINE_NONE.format(
             name=cl.name, root=cl.root, exec_timeout=cl.exec_timeout_s
         )
+    if cl.extra_roots:
+        line += P.CLUSTER_EXTRA_PART.format(dirs=", ".join(
+            P.CLUSTER_EXTRA_DIR[e.mode].format(path=e.path) for e in cl.extra_roots))
     if cl.guide:
         indented = "\n".join("  " + ln for ln in cl.guide.splitlines())
         line += "\n" + indented
@@ -219,9 +222,10 @@ def jobs_overview(batches: list[dict], ops: list[dict], unregistered: list[dict]
         for op in ops[:15]:
             lines.append("  - " + op_line(op))
     if unregistered:
-        lines.append("Unregistered Slurm jobs detected under project root:")
+        lines.append(P.UNREGISTERED_TITLE)
         for u in unregistered:
-            lines.append("  - %s on %s (%s)" % (u["slurm_id"], u["cluster"], u["workdir"]))
+            lines.append("  - %s on %s (%s)%s" % (u["slurm_id"], u["cluster"], u["workdir"],
+                                                  "" if u["project"] else P.UNREGISTERED_SHARED))
     return "\n".join(lines)
 
 

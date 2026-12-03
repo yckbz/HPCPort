@@ -6,12 +6,13 @@ projects sharing that cluster, while concurrency limits (max_jobs) and standing
 budgets remain strictly independent per project.
 
 No rigid directory naming (like <sid>.rNN) is required: any workdir inside the
-project's remote root is accepted, and jobs group under an optional `batch`
+project's remote root or a read-write extra directory is accepted, and jobs group under an optional `batch`
 label (auto-generated b001, b002, ... when omitted).
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import posixpath
@@ -21,7 +22,7 @@ import shlex
 import threading
 import time
 
-from . import slurm
+from . import remote_dirs, slurm
 from .executor import Executor, TransportError
 
 log = logging.getLogger("hpcport.jobs")
@@ -44,16 +45,6 @@ class JobError(Exception):
         super().__init__(code)
         self.code = code
         self.params = params
-
-
-def inside(root: str, path: str) -> bool:
-    return path == root or path.startswith(root.rstrip("/") + "/")
-
-
-def under_root(root: str, real_root: str, path: str) -> str:
-    if path == real_root:
-        return root
-    return root.rstrip("/") + "/" + path[len(real_root.rstrip("/")) + 1:]
 
 
 def counted(prefix: str = "") -> tuple[str, tuple]:
@@ -118,8 +109,9 @@ class JobService:
         with self.lock:
             return self._cluster_locks.setdefault(cluster, threading.RLock())
 
-    def note_root(self, project: str, cluster: str, real: str) -> None:
-        self.db.set_meta("root:%s:%s" % (project, cluster), real)
+    def note_roots(self, project: str, cluster: str, real: dict[str, str]) -> None:
+        """Remember resolved paths of project directories (configured -> resolved)."""
+        self.db.set_meta("root:%s:%s" % (project, cluster), json.dumps(real, sort_keys=True))
 
     def clear_roots(self, project: str | None = None, cluster: str | None = None) -> None:
         rows = self.db.all("SELECT key FROM meta WHERE key LIKE 'root:%'")
@@ -138,8 +130,36 @@ class JobService:
         ):
             self._want.add(cluster)
 
-    def _real_root(self, project: str, cluster: str) -> str | None:
-        return self.db.get_meta("root:%s:%s" % (project, cluster))
+    def _real_dirs(self, project: str, cluster: str) -> dict[str, str]:
+        raw = self.db.get_meta("root:%s:%s" % (project, cluster))
+        if not raw:
+            return {}
+        try:
+            got = json.loads(raw)
+        except ValueError:
+            got = None
+        if isinstance(got, dict):
+            return {k: v for k, v in got.items() if isinstance(k, str) and isinstance(v, str)}
+        # Before extra directories, the resolved remote root was stored as plain text.
+        p = self.projects.get(project)
+        cl = p.clusters.get(cluster) if p is not None else None
+        return {cl.root: raw} if cl is not None else {}
+
+    def _owners(self, cluster: str, workdir: str) -> dict[str, str]:
+        """Projects whose read-write directories on `cluster` contain `workdir`,
+        mapped to the workdir as shown to that project."""
+        owners: dict[str, str] = {}
+        for pname in sorted(self.projects):
+            cl = self.projects[pname].clusters.get(cluster)
+            if cl is None:
+                continue
+            real = self._real_dirs(pname, cluster)
+            rw = [(path, real.get(path)) for path, mode in cl.dirs if mode == remote_dirs.RW]
+            if any(remote_dirs.inside(path, workdir) for path, _ in rw):
+                owners[pname] = workdir
+            elif any(rp and remote_dirs.inside(rp, workdir) for _, rp in rw):
+                owners[pname] = remote_dirs.shown_path(rw, workdir)
+        return owners
 
     # ------------------------------------------------------------------ submit
     def submit(self, project: str, cluster: str, workdir: str, scripts: list[str],
@@ -168,7 +188,7 @@ class JobService:
         cand_wd = raw_wd if raw_wd.startswith("/") else posixpath.normpath(
             posixpath.join(cl.root, raw_wd)
         )
-        real, wd, files = self._probe(project, ex, cl, cand_wd, scripts)
+        real, wd, files, resolved = self._probe(project, ex, cl, cand_wd, scripts)
         texts = self._read_scripts(ex, cluster, real, files)
 
         headers = {}
@@ -193,7 +213,7 @@ class JobService:
         previews = {f: texts[f][:SCRIPT_PREVIEW_MAX] for f in files}
 
         with self.lock:
-            self._check_duplicates(project, cluster, wd, files)
+            self._check_duplicates(project, cluster, wd, real, resolved, files)
             if batch is None:
                 while True:
                     cand = "b%03d" % self.db.next_counter("batch:" + project)
@@ -367,16 +387,22 @@ class JobService:
             "gpu_hours": _total(a.gpu_hours for a in asked.values()),
         }
 
-    def _check_duplicates(self, project: str, cluster: str, wd: str, files: list[str]) -> None:
+    def _check_duplicates(self, project: str, cluster: str, wd: str, real_wd: str,
+                          resolved: list[tuple[str, str | None]], files: list[str]) -> None:
+        """Refuse scripts that already have an active job in the same directory.
+
+        Directories are compared by resolved location, since project directories
+        may alias each other and the same place can then be spelled differently;
+        a job whose directory is no longer configured is compared by spelling."""
         for f in files:
-            dup = self.db.one(
-                "SELECT slurm_id, state FROM jobs WHERE project = ? AND cluster = ? "
-                "AND workdir = ? AND script = ? AND state IN (%s)" % slurm.marks(slurm.ACTIVE),
-                (project, cluster, wd, f) + slurm.ACTIVE,
-            )
-            if dup:
-                raise JobError("duplicate", script=f, jobid=dup["slurm_id"] or "-",
-                               state=dup["state"])
+            for row in self.db.all(
+                "SELECT workdir, slurm_id, state FROM jobs WHERE project = ? AND cluster = ? "
+                "AND script = ? AND state IN (%s)" % slurm.marks(slurm.ACTIVE),
+                (project, cluster, f) + slurm.ACTIVE,
+            ):
+                if row["workdir"] == wd or remote_dirs.real_path(resolved, row["workdir"]) == real_wd:
+                    raise JobError("duplicate", script=f, jobid=row["slurm_id"] or "-",
+                                   state=row["state"])
 
     def _drop_unsent(self, submit_no, project, batch, prev_batch_row, cluster, failure) -> None:
         unsent = self.db.all(
@@ -422,18 +448,20 @@ class JobService:
             "n=0; for f in %s; do [ -f \"$f\" ] && { printf 'SCRIPT %%s\\n' \"$f\"; n=1; }; "
             "done; [ $n = 1 ] || printf 'MISSING %%s\\n' %s" % (p, q(p)) for p in patterns
         )
+        paths = [d for d, _ in cl.dirs]
         cmd = (
-            "root=$(cd -- %s 2>/dev/null && pwd -P); wd=$(cd -- %s 2>/dev/null && pwd -P)\n"
-            "printf 'ROOT %%s\\nWD %%s\\n' \"$root\" \"$wd\"\n"
+            remote_dirs.resolve_lines(paths)
+            + "wd=$(cd -- %s 2>/dev/null && pwd -P)\n"
+            "printf 'WD %%s\\n' \"$wd\"\n"
             "if [ -n \"$wd\" ]; then cd -- \"$wd\"\n"
-            "shopt -s nullglob\n%s\nfi" % (q(cl.root), q(workdir), loops)
+            "shopt -s nullglob\n%s\nfi" % (q(workdir), loops)
         )
         try:
             r = ex.run(cmd)
         except TransportError as e:
             raise JobError("unreachable", cluster=cl.name, script=None, error=str(e),
                            n_sent=0, n_unsent=len(patterns), ids="")
-        info = {"ROOT": "", "WD": ""}
+        info = {"WD": ""}
         files, missing = [], []
         for line in r.out.splitlines():
             key, _, val = line.partition(" ")
@@ -443,18 +471,33 @@ class JobService:
                 files.append(val)
             elif key == "MISSING":
                 missing.append(val)
-        root, wd = info["ROOT"], info["WD"]
-        if not root:
-            raise JobError("no_root", cluster=cl.name, root=cl.root)
-        with self.lock:
-            self.note_root(project, cl.name, root)
-        if not wd or not inside(root, wd):
+        wd = info["WD"]
+        real = remote_dirs.parse_resolved(r.out, len(paths))
+        if any(real):
+            with self.lock:
+                self.note_roots(project, cl.name,
+                                {path: rp for path, rp in zip(paths, real) if rp})
+        if not wd:
+            # Missing workdir: say whether its project directory is missing too.
+            named = posixpath.normpath(workdir)
+            hits = [(path, rp) for path, rp in zip(paths, real)
+                    if remote_dirs.inside(path, named) or (rp and remote_dirs.inside(rp, named))]
+            if hits and all(rp is None for _, rp in hits):
+                raise JobError("no_root", cluster=cl.name, root=hits[0][0])
+            if hits:
+                raise JobError("workdir_missing", path=workdir, cluster=cl.name)
+        mode = remote_dirs.access(((rp, m) for rp, (_, m) in zip(real, cl.dirs)), wd) if wd else None
+        if mode == remote_dirs.RO:
+            raise JobError("workdir_readonly", path=workdir, cluster=cl.name)
+        if mode != remote_dirs.RW:
+            if real[0] is None:
+                raise JobError("no_root", cluster=cl.name, root=cl.root)
             raise JobError("workdir_outside", path=workdir, cluster=cl.name, root=cl.root)
-        shown = under_root(cl.root, root, wd)
+        shown = remote_dirs.shown_path(zip(paths, real), wd)
         bad = [f for f in files if not NAME_RE.match(f)]
         if missing or bad or not files:
             raise JobError("missing_scripts", workdir=shown, scripts=", ".join(missing + bad))
-        return wd, shown, files
+        return wd, shown, files, list(zip(paths, real))
 
     def _read_scripts(self, ex, cluster, wd, files) -> dict[str, str]:
         q = shlex.quote
@@ -1083,6 +1126,7 @@ class JobService:
             if r.rc != 0:
                 raise TransportError("squeue failed on %s: %s" % (cluster, r.err.strip()[-300:]))
             listed = slurm.parse_squeue(r.out)
+            self._cache_dirs(cluster, ex, listed)
             missing = [j for j in known if j["slurm_id"] not in listed]
             acct, sections = self._ask_ended(ex, missing) if missing else ({}, {})
             changed: set[tuple[str, str]] = set()
@@ -1203,35 +1247,54 @@ class JobService:
             run_s=elapsed,
         )
 
+    def _cache_dirs(self, cluster: str, ex: Executor, listed: dict) -> None:
+        """Resolve read-write project directories whose resolved path is not cached
+        yet, so a job under a shared directory is matched to every project owning it.
+        Runs only while Slurm lists jobs HPCPort did not register."""
+        with self.lock:
+            ids = {r["slurm_id"] for r in self.db.all(
+                "SELECT slurm_id FROM jobs WHERE cluster = ? AND slurm_id IS NOT NULL", (cluster,))}
+            if all(jid in ids for jid in listed):
+                return
+            todo = []
+            for pname in sorted(self.projects):
+                cl = self.projects[pname].clusters.get(cluster)
+                if cl is None:
+                    continue
+                cached = self._real_dirs(pname, cluster)
+                todo += [(pname, path) for path, mode in cl.dirs
+                         if mode == remote_dirs.RW and path not in cached]
+        if not todo:
+            return
+        paths = sorted({path for _, path in todo})
+        try:
+            r = ex.run(remote_dirs.resolve_lines(paths), timeout=SYNC_TIMEOUT)
+        except TransportError as e:
+            log.warning("could not resolve project directories on %s: %s", cluster, e)
+            return
+        real = dict(zip(paths, remote_dirs.parse_resolved(r.out, len(paths))))
+        with self.lock:
+            for pname in sorted({p for p, _ in todo}):
+                got = {path: real[path] for p, path in todo if p == pname and real[path]}
+                if got:
+                    self.note_roots(pname, cluster, {**self._real_dirs(pname, cluster), **got})
+
     def _note_unregistered(self, cluster: str, listed: dict) -> None:
         known = {
             j["slurm_id"] for j in self.db.all(
                 "SELECT slurm_id FROM jobs WHERE cluster = ? AND slurm_id IS NOT NULL", (cluster,))
         }
-        # Match unregistered jobs against every project attached to this cluster
-        proj_roots = []
-        for pname, p in self.projects.items():
-            cl = p.clusters.get(cluster)
-            if cl is None:
-                continue
-            real = self._real_root(pname, cluster)
-            proj_roots.append((pname, cl.root, real))
+        # Unregistered jobs are a last line of defense: a job under directories that
+        # several projects share is reported without a project ('').
         seen = set()
         for jid, row in listed.items():
             if jid in known:
                 continue
             wd = row["workdir"]
-            matched = None
-            for pname, root, real in proj_roots:
-                if inside(root, wd):
-                    matched = (pname, wd)
-                    break
-                if real and inside(real, wd):
-                    matched = (pname, under_root(root, real, wd))
-                    break
-            if matched is None:
+            owners = self._owners(cluster, wd)
+            if not owners:
                 continue
-            pname, shown_wd = matched
+            pname, shown_wd = owners.popitem() if len(owners) == 1 else ("", wd)
             seen.add(jid)
             self.db.run(
                 "INSERT INTO unregistered (cluster, slurm_id, project, workdir, first_seen) "
@@ -1483,12 +1546,13 @@ class JobService:
         )
 
     def unregistered(self, project: str | None = None) -> list[dict]:
-        if project is not None:
-            return self.db.all(
-                "SELECT * FROM unregistered WHERE active = 1 AND project = ? ORDER BY first_seen",
-                (project,),
-            )
-        return self.db.all("SELECT * FROM unregistered WHERE active = 1 ORDER BY first_seen")
+        """Active unregistered jobs; a project also sees those of unknown project
+        found under its own read-write directories."""
+        rows = self.db.all("SELECT * FROM unregistered WHERE active = 1 ORDER BY first_seen")
+        if project is None:
+            return rows
+        return [r for r in rows if r["project"] == project
+                or (r["project"] == "" and project in self._owners(r["cluster"], r["workdir"]))]
 
     def cluster_usage(self, project: str, cluster: str) -> dict:
         r = self.db.all(

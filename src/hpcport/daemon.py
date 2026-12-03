@@ -215,7 +215,7 @@ class Daemon:
             if old is not None:
                 for cname, old_cl in old.clusters.items():
                     new_cl = new.clusters.get(cname)
-                    if new_cl is None or new_cl.root != old_cl.root:
+                    if new_cl is None or new_cl.dirs != old_cl.dirs:
                         self.jobs.clear_roots(project=name, cluster=cname)
                     if new_cl is not None and new_cl.max_jobs > old_cl.max_jobs:
                         self.jobs.want_cluster(cname)
@@ -257,7 +257,7 @@ class Daemon:
             with self.lock:
                 version = attach.record(p, cl, max_jobs=max_jobs)
                 self.ex[cluster_name] = ex
-                self.jobs.note_root(project, cluster_name, real)
+                self.jobs.note_roots(project, cluster_name, {cl.root: real})
                 self.settings.attached(project, cluster_name, cl, max_jobs, version)
                 self.waits.notify(project, "cluster_attached", "cluster:" + cluster_name,
                                   {"cluster": cluster_name, "root": cl.root,

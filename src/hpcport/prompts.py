@@ -13,7 +13,7 @@ You are connected to HPCPort, a compute-server execution gateway and job manager
 {clusters}
 ## Operating rules
 - Access remote compute servers exclusively through HPCPort tools (`remote_exec`, `transfer`, `remote_stop`, `submit`, `jobs`, `cancel`, `wait_for`). Do not run `ssh`, `scp`, or `rsync` directly from a local shell.
-- All remote operations are confined to each server's project remote root. Do not attempt to delete or modify files outside it.
+- Remote operations are confined to each server's project directories: the remote root plus any extra directories listed above. Write only inside the remote root and read-write extra directories; read-only extra directories may be read and used as transfer sources. Do not attempt to delete or modify files anywhere else.
 - On Slurm clusters (`scheduler: slurm`), always submit batch workloads with `submit`; never invoke `sbatch`, `srun`, or `salloc` inside `remote_exec`. Keep login-node commands lightweight.
 - On bare SSH servers (`scheduler: none`), run long workloads with `remote_exec(..., background=True)` and monitor them with `jobs` or `wait_for`.
 - Approvals (job budgets, dangerous commands, large transfers, preset edits) are decided solely by the user on the HPCPort Web dashboard. Never attempt to call HPCPort's internal HTTP API or run `hpcport` approval commands. If the user needs to view jobs or approve a request, call `open_dashboard`.
@@ -40,22 +40,24 @@ CLUSTER_LINE_NONE = (
     "max exec timeout {exec_timeout}s"
 )
 CLUSTER_TEMPLATE_PART = "; job template `{template}`"
+CLUSTER_EXTRA_PART = "; extra directories: {dirs}"
+CLUSTER_EXTRA_DIR = {"rw": "`{path}` (read-write)", "ro": "`{path}` (read-only)"}
 NO_CLUSTERS = "- (no compute servers attached to this project yet; use `open_dashboard` -> Settings to attach one)"
 
 # === 2. MCP tool descriptions
 
 TOOL_REMOTE_EXEC = """\
-Run a shell command on a compute server inside the project's remote root.
+Run a shell command on a compute server inside one of the project's directories (remote root by default).
 
 - Runs detached in a login shell inside `cwd` (pipes, heredocs, `module load`, `conda activate` all work).
 - `upload`: optional local files/directories (inside the project's local directory) copied to `cwd` before running.
 - Waits up to {wait_s}s by default; if still running, continues in the background as `op:<id>`. Set `background=True` for long-running commands so the call returns immediately.
 - Enforces `timeout_s` by terminating the entire process group (and cleans up leftover child processes on return).
-- On Slurm clusters, `sbatch`/`srun`/`salloc` are refused here (use `submit`). Risky operations (deleting outside root, editing dotfiles/`~/.ssh`, `crontab`, `scancel`, nested `ssh`, `pkill`) require user approval on the Web dashboard."""
+- On Slurm clusters, `sbatch`/`srun`/`salloc` are refused here (use `submit`). Risky operations (deleting outside the remote root and read-write directories, editing dotfiles/`~/.ssh`, `crontab`, `scancel`, nested `ssh`, `pkill`) require user approval on the Web dashboard."""
 
 ARG_CLUSTER = "Name of the compute server preset attached to this project."
 ARG_EXEC_COMMAND = "Shell command to execute on the server."
-ARG_EXEC_CWD = "Remote working directory (absolute path inside remote root, or relative to remote root). Defaults to remote root."
+ARG_EXEC_CWD = "Remote working directory: relative to remote root, or an absolute path inside remote root or an extra directory (read-write when uploading). Defaults to remote root."
 ARG_EXEC_UPLOAD = "Local files or directories inside the project's local directory to upload to `cwd` before running."
 ARG_EXEC_TIMEOUT = "Time limit in seconds (up to the server's `exec_timeout_s`). Defaults to 120s in foreground or `exec_timeout_s` in background."
 ARG_BACKGROUND = "If true, start in the background and return `op:<id>` immediately without waiting."
@@ -63,7 +65,7 @@ ARG_BACKGROUND = "If true, start in the background and return `op:<id>` immediat
 TOOL_TRANSFER = """\
 Copy files or directories via `rsync -a --partial` between local project directory and a server, or between two servers (relayed through this machine).
 
-- Remote endpoints use `<server>:<path>` (relative paths resolve from remote root; `<server>:` means remote root). Local endpoints must lie inside the project's local directory.
+- Remote endpoints use `<server>:<path>` (relative paths resolve from remote root; `<server>:` means remote root; absolute paths may point into extra directories, read-only ones only as source). Local endpoints must lie inside the project's local directory.
 - Interrupted transfers resume automatically when the same call is repeated.
 - Transfers exceeding the project's size limit require user approval on the Web dashboard."""
 
@@ -78,12 +80,12 @@ ARG_OP_ID = "Numeric operation ID (e.g. 12 for `op:12`)."
 TOOL_SUBMIT = """\
 Submit one or more Slurm job scripts on a Slurm cluster and register them under a batch.
 
-- `workdir` can be any directory inside the project's remote root (absolute or relative to remote root); scripts must already exist there and declare `#SBATCH` directives (including `#SBATCH -t` and CPU/GPU counts so HPCPort can calculate resource limits).
+- `workdir` can be any directory inside the project's remote root (absolute or relative to remote root) or a read-write extra directory (absolute); scripts must already exist there and declare `#SBATCH` directives (including `#SBATCH -t` and CPU/GPU counts so HPCPort can calculate resource limits).
 - `batch` is an optional batch label; omit it to auto-generate a short ID (`b001`, `b002`, ...), or reuse an existing label to aggregate multiple submissions into one batch.
 - Jobs exceeding the project's `max_jobs` concurrency limit are queued as `held` and submitted automatically as slots free up.
 - If user approval is required (no standing budget, unknown resources, or over limit), `submit` waits up to `wait_s` (default 180s) for approval on the Web dashboard; if still pending, it returns the approval ID and submits automatically once approved."""
 
-ARG_WORKDIR = "Working directory on the cluster (inside remote root; absolute or relative to remote root)."
+ARG_WORKDIR = "Working directory on the cluster: relative to remote root, or an absolute path inside remote root or a read-write extra directory."
 ARG_SCRIPTS = "Job script paths relative to `workdir`, or glob patterns such as `run_*.sh`."
 ARG_DESC = "Short one-line description (<= 60 chars) shown on the dashboard and approval cards."
 ARG_BATCH = "Optional batch label (alphanumeric, '.', '_', '-'). Omit to auto-assign `b001`, `b002`, etc."
@@ -128,7 +130,7 @@ ARG_CHANGES = "Mapping of preset fields to new values (`null` removes a field). 
 ARG_PROPOSAL_SUMMARY = "Concise one-line explanation of why this preset change is proposed."
 
 TOOL_INFO = """\
-Return the current project's compute servers (Slurm clusters and bare SSH servers), remote root directories, allowed partitions, concurrency limits, usage guides, and standing budget status.
+Return the current project's compute servers (Slurm clusters and bare SSH servers), remote roots and extra directories, allowed partitions, concurrency limits, usage guides, and standing budget status.
 Call this once at the start of a session before running commands or submitting jobs."""
 
 TOOL_OPEN_DASHBOARD = """\
@@ -141,6 +143,9 @@ ARG_TAB = "Optional tab to focus: `approvals`, `jobs`, `audit`, or `settings`."
 
 NOTICES_HEADER = "[HPCPort notices]"
 NOTICES_SEP = "---"
+
+UNREGISTERED_TITLE = "Unregistered Slurm jobs detected under project directories:"
+UNREGISTERED_SHARED = " [project unknown: directory shared with other projects]"
 
 NOTICE_TEXTS = {
     "batch_done": "Batch `{batch}` on `{cluster}` finished ({summary}).",
@@ -232,8 +237,10 @@ ERRORS = {
     "bad_script": "Script `{script}` must begin with a `#!` shebang line.",
     "no_partition": "Script `{script}` must declare a `#SBATCH -p/--partition` allowed on `{cluster}` ({allowed}).",
     "partition_denied": "Partition `{partition}` in `{script}` is not allowed on `{cluster}` (allowed: {allowed}).",
-    "no_root": "Remote root `{root}` does not exist on `{cluster}`.",
-    "workdir_outside": "Working directory `{path}` lies outside remote root `{root}` on `{cluster}`.",
+    "no_root": "Remote directory `{root}` does not exist on `{cluster}`.",
+    "workdir_outside": "Working directory `{path}` lies outside the project's directories on `{cluster}` (remote root `{root}`; `info` lists extra directories).",
+    "workdir_missing": "Working directory `{path}` does not exist on `{cluster}`.",
+    "workdir_readonly": "Working directory `{path}` lies in a read-only directory on `{cluster}`; submit from the remote root or a read-write directory.",
     "missing_scripts": "Script(s) not found in `{workdir}`: {scripts}.",
     "duplicate": "Script `{script}` already has an active job ({jobid}, state `{state}`).",
     "unreachable": "Server `{cluster}` could not be reached: {error}. State was left unchanged.",
@@ -252,9 +259,11 @@ ERRORS = {
     "op_ended": "Operation `op:{id}` ({kind}) has already ended.",
     "bad_timeout_s": "`timeout_s` must be between 1 and {max} on `{cluster}`.",
     "bad_transfer_timeout": "`timeout_s` for transfer must be between 1 and {max}.",
-    "bad_cwd": "Directory `{path}` lies outside remote root `{root}` on `{cluster}`.",
+    "bad_cwd": "Directory `{path}` lies outside the project's directories on `{cluster}` (remote root `{root}`; `info` lists extra directories).",
     "no_cwd": "Directory `{path}` does not exist on `{cluster}`.",
-    "remote_outside": "Remote path `{path}` lies outside remote root `{root}` on `{cluster}`.",
+    "cwd_readonly_link": "Directory `{path}` on `{cluster}` lies in a writable directory by name but resolves through a symlink into a read-only one; use its real path as `cwd`.",
+    "remote_outside": "Remote path `{path}` lies outside the project's directories on `{cluster}` (remote root `{root}`; `info` lists extra directories).",
+    "remote_readonly": "Remote path `{path}` lies in a read-only directory on `{cluster}`; write to the remote root or a read-write directory instead.",
     "local_outside": "Local path `{path}` lies outside project local directory `{project_dir}`.",
     "local_protected": "Writing to protected local path `{path}` is not allowed.",
     "no_local_dir": "Project `{project}` has no `local_dir` configured; local file uploads/transfers are disabled.",

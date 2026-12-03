@@ -15,7 +15,6 @@ import json
 import logging
 import os
 import posixpath
-import re
 import shlex
 import shutil
 import signal
@@ -24,7 +23,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import guard
+from . import guard, remote_dirs
 from .config import staging_dir
 from .executor import TransportError
 
@@ -45,7 +44,7 @@ POLL_BACKOFF_S = 60.0
 EXEC_SLOTS = 4
 TRANSFER_SLOTS = 2
 UPLOAD_TIMEOUT_S = 300
-SAFE_PATH = re.compile(r"^[A-Za-z0-9._/@%+=,-]+$")
+SAFE_PATH = remote_dirs.SAFE_PATH
 LOCAL_PROTECTED = (".git",)
 
 RUNNER = r"""__hpcp_d=%(d)s
@@ -303,52 +302,72 @@ class GatewayService:
             if (cluster is None or k[1] == cluster) and (project is None or k[0] == project):
                 self._facts.pop(k, None)
 
-    def facts(self, project: str, cluster: str) -> dict:
-        key = (project, cluster)
-        if key not in self._facts:
-            _, cl, ex = self._cluster(project, cluster)
-            try:
-                r = ex.run(
-                    "printf 'HOME %%s\\n' \"$HOME\"; printf 'REAL %%s\\n' "
-                    "\"$(cd -- %s 2> /dev/null && pwd -P)\"" % shlex.quote(cl.root),
-                    timeout=60,
-                )
-            except TransportError as e:
-                raise GatewayError("unreachable", cluster=cluster, error=str(e))
-            got = dict(line.partition(" ")[::2] for line in r.out.splitlines())
-            if not got.get("REAL"):
-                raise GatewayError("no_root", cluster=cluster, root=cl.root)
-            self._facts[key] = {"home": got.get("HOME") or None, "real": got["REAL"]}
-        return self._facts[key]
+    def facts(self, project: str, cl) -> dict:
+        """Home directory and the directories of attachment `cl` on the server.
 
-    def _remote_path(self, project: str, cl, path: str, what: str = "remote_outside") -> str:
+        `dirs` holds (configured path, resolved path or None, mode) per directory,
+        taken from `cl`, so one request checks everything against one
+        configuration. Only what does not depend on the configuration is cached:
+        the home directory and each configured path's resolved path. A path
+        missing from the cache, including one that did not resolve before (an
+        extra directory created later), is resolved again."""
+        key = (project, cl.name)
+        cached = self._facts.get(key)
+        paths = [d for d, _ in cl.dirs]
+        if cached is None or any(p not in cached["real"] for p in paths):
+            ex = self.ex.get(cl.name)
+            if ex is None:
+                raise GatewayError("unknown_cluster", cluster=cl.name, clusters="-")
+            try:
+                r = ex.run("printf 'HOME %s\\n' \"$HOME\"\n" + remote_dirs.resolve_lines(paths),
+                           timeout=60)
+            except TransportError as e:
+                raise GatewayError("unreachable", cluster=cl.name, error=str(e))
+            home = next((ln[5:] for ln in r.out.splitlines() if ln.startswith("HOME ")), "")
+            real = remote_dirs.parse_resolved(r.out, len(paths))
+            cached = {"home": home or None,
+                      "real": {p: rp for p, rp in zip(paths, real) if rp}}
+            self._facts[key] = cached
+        if cl.root not in cached["real"]:
+            raise GatewayError("no_root", cluster=cl.name, root=cl.root)
+        return {"home": cached["home"],
+                "dirs": [(p, cached["real"].get(p), m) for p, m in cl.dirs]}
+
+    def _remote_path(self, project: str, cl, path: str,
+                     what: str = "remote_outside") -> tuple[str, str]:
+        """Normalize `path` (relative to the remote root), check by name that it
+        lies in a project directory, and return it with its access by name.
+
+        Write access is decided on the server with resolved symlinks only (by
+        `_verify_remote_path` or the launcher), as for job submission."""
         full = posixpath.normpath(path if path.startswith("/") else posixpath.join(cl.root, path))
-        real = self.facts(project, cl.name)["real"]
-        if not any(full == r or full.startswith(r.rstrip("/") + "/") for r in (cl.root, real)):
+        hits = [(p, rp, m) for p, rp, m in self.facts(project, cl)["dirs"]
+                if remote_dirs.inside(p, full) or (rp and remote_dirs.inside(rp, full))]
+        if not hits:
             raise GatewayError(what, path=path, root=cl.root, cluster=cl.name)
-        return full
+        if all(rp is None for _, rp, _ in hits):
+            raise GatewayError("no_root", cluster=cl.name, root=hits[0][0])
+        mode = remote_dirs.RW if any(m == remote_dirs.RW for _, _, m in hits) else remote_dirs.RO
+        return full, mode
 
     def _verify_remote_path(self, cl, path: str, shown: str,
                             must_exist: bool = False,
                             missing_code: str = "no_cwd",
-                            outside_code: str = "bad_cwd") -> str:
+                            outside_code: str = "bad_cwd",
+                            write: bool = False) -> str:
         """Verify on the remote host via `pwd -P` that `path` (or its deepest
-        existing ancestor when must_exist=False) stays inside `cl.root`."""
+        existing ancestor when must_exist=False) lies in a project directory,
+        a read-write one when `write`."""
         q = shlex.quote
         if must_exist:
             script = (
-                "root=$(cd -- %s 2>/dev/null && pwd -P)\n"
-                "if [ -z \"$root\" ]; then echo 'HPCP_ERR noroot'\n"
-                "elif ! cd -- %s 2>/dev/null; then echo 'HPCP_ERR missing'\n"
-                "else p=$(pwd -P); case \"$p/\" in \"$root\"/*) "
-                "printf 'HPCP_REAL %%s\\n' \"$p\";; *) echo 'HPCP_ERR outside';; esac\n"
+                "if ! cd -- %s 2>/dev/null; then echo 'HPCP_ERR missing'\n"
+                "else printf 'HPCP_REAL %%s\\n' \"$(pwd -P)\"\n"
                 "fi\n"
-                % (q(cl.root), q(path))
+                % q(path)
             )
         else:
             script = (
-                "root=$(cd -- %s 2>/dev/null && pwd -P)\n"
-                "if [ -z \"$root\" ]; then echo 'HPCP_ERR noroot'; exit 0; fi\n"
                 "cur=%s\n"
                 "while [ ! -e \"$cur\" ] && [ ! -L \"$cur\" ]; do\n"
                 "  parent=$(dirname -- \"$cur\")\n"
@@ -373,13 +392,13 @@ class GatewayService:
                 "  p=\"${tdir:+$tdir/$(basename -- \"$cur\")}\"\n"
                 "fi\n"
                 "if [ -z \"$p\" ]; then echo 'HPCP_ERR outside'\n"
-                "else case \"$p/\" in \"$root\"/*) "
-                "printf 'HPCP_REAL %%s\\n' \"$p\";; *) echo 'HPCP_ERR outside';; esac\n"
+                "else printf 'HPCP_REAL %%s\\n' \"$p\"\n"
                 "fi\n"
-                % (q(cl.root), q(path))
+                % q(path)
             )
+        paths = [d for d, _ in cl.dirs]
         try:
-            r = self._run(cl.name, script, timeout=60)
+            r = self._run(cl.name, script + remote_dirs.resolve_lines(paths), timeout=60)
         except TransportError as e:
             raise GatewayError("unreachable", cluster=cl.name, error=str(e))
         err = None
@@ -390,13 +409,18 @@ class GatewayService:
                 err = val.strip()
             elif key == "HPCP_REAL":
                 real = val
-        if err == "noroot":
-            raise GatewayError("no_root", cluster=cl.name, root=cl.root)
+        resolved = remote_dirs.parse_resolved(r.out, len(paths))
         if err == "missing":
             raise GatewayError(missing_code, path=shown, cluster=cl.name)
-        if err == "outside" or not real:
-            raise GatewayError(outside_code, path=shown, root=cl.root, cluster=cl.name)
-        return real
+        mode = remote_dirs.access(
+            ((rp, m) for rp, (_, m) in zip(resolved, cl.dirs)), real) if real else None
+        if mode == remote_dirs.RW or (mode == remote_dirs.RO and not write):
+            return real
+        if mode == remote_dirs.RO:
+            raise GatewayError("remote_readonly", path=shown, cluster=cl.name)
+        if not any(resolved):
+            raise GatewayError("no_root", cluster=cl.name, root=cl.root)
+        raise GatewayError(outside_code, path=shown, root=cl.root, cluster=cl.name)
 
     def _local_path(self, p, path: str, dest: bool = False, name: str | None = None) -> Path:
         if p.local_dir is None:
@@ -502,17 +526,20 @@ class GatewayService:
             raise GatewayError("bad_timeout_s", max=cl.exec_timeout_s, cluster=cluster)
         else:
             limit = int(timeout_s)
-        wd = self._remote_path(project, cl, cwd or cl.root, "bad_cwd")
+        wd, wd_mode = self._remote_path(project, cl, cwd or cl.root, "bad_cwd")
         files = []
         for f in upload or ():
             lp = self._local_path(p, f)
             if not lp.exists():
                 raise GatewayError("bad_upload", path=f)
             files.append(str(lp))
-        facts = self.facts(project, cluster)
+        facts = self.facts(project, cl)
         found = guard.check(
             command,
-            guard.place_for([cl.root, facts["real"]], wd, facts["home"], cl.extra_paths),
+            guard.place_for(
+                [d for p, rp, m in facts["dirs"] if m == remote_dirs.RW for d in (p, rp)],
+                wd, facts["home"], cl.extra_paths,
+            ),
             cl.gateway_allow,
             scheduler=cl.scheduler,
         )
@@ -534,7 +561,7 @@ class GatewayService:
                 raise GatewayError("bad_path", path=cwd)
             real_wd = self._verify_remote_path(
                 cl, wd, cwd or cl.root,
-                must_exist=True, missing_code="no_cwd", outside_code="bad_cwd",
+                must_exist=True, missing_code="no_cwd", outside_code="bad_cwd", write=True,
             )
             if ex.rsync_rsh() is not None and not SAFE_PATH.match(real_wd):
                 raise GatewayError("bad_path", path=cwd or cl.root)
@@ -569,7 +596,7 @@ class GatewayService:
             ]
             self.on_change(project)
         wait = 0.0 if background else min(self.wait_s, p.gateway.wait_s)
-        script = self._start_script(project, cl, ex, d, wd, command, limit, wait, done)
+        script = self._start_script(project, cl, ex, d, wd, wd_mode, command, limit, wait, done)
         stop_hb = threading.Event()
         if wait > 0 and on_tick is not None:
             t0_hb = time.monotonic()
@@ -602,6 +629,8 @@ class GatewayService:
                 if st["error"] == "outside":
                     raise GatewayError("bad_cwd", path=cwd or cl.root, root=cl.root,
                                        cluster=cluster)
+                if st["error"] == "readonly":
+                    raise GatewayError("cwd_readonly_link", path=cwd or cl.root, cluster=cluster)
                 raise GatewayError("exec_failed", cluster=cluster,
                                    error=" ".join((r.err or st["error"]).split())[-300:])
             with self.lock:
@@ -616,7 +645,12 @@ class GatewayService:
             with self.lock:
                 self._inline.discard(op_id)
 
-    def _start_script(self, project, cl, ex, d, cwd, command, limit, wait, done) -> str:
+    def _start_script(self, project, cl, ex, d, cwd, cwd_mode, command, limit, wait,
+                      done) -> str:
+        """Launch script. The guard classified relative paths by the name of `cwd`,
+        so its resolved location must grant at least the access its name does:
+        a writable-by-name `cwd` reaching a read-only directory through a symlink
+        is refused."""
         q = shlex.quote
         runner = RUNNER % {
             "d": q(d), "cwd": q(cwd), "project": q(project), "cluster": q(cl.name),
@@ -631,8 +665,14 @@ class GatewayService:
             "real=$(cd -- \"$root\" 2> /dev/null && pwd -P)\n"
             "if [ -z \"$real\" ]; then echo 'HPCP_ERR noroot'\n"
             "elif ! cd -- %(cwd)s 2> /dev/null; then echo 'HPCP_ERR nocwd'\n"
-            "else case \"$(pwd -P)/\" in \"$real\"/*) ok=1;; *) ok=0;; esac\n"
-            "if [ $ok = 0 ]; then echo 'HPCP_ERR outside'\n"
+            "else __hpcp_p=$(pwd -P)\n"
+            "__hpcp_in() { for __hpcp_r in \"$@\"; do\n"
+            "  __hpcp_r=$(cd -- \"$__hpcp_r\" 2> /dev/null && pwd -P) || continue\n"
+            "  [ \"$__hpcp_r\" = / ] && continue\n"
+            "  case \"$__hpcp_p/\" in \"$__hpcp_r\"/*) return 0;; esac\n"
+            "done; return 1; }\n"
+            "if ! __hpcp_in %(dirs)s; then echo 'HPCP_ERR outside'\n"
+            "elif ! __hpcp_in %(need)s; then echo 'HPCP_ERR readonly'\n"
             "elif ! mkdir -p \"$d\"; then echo 'HPCP_ERR mkdir'\n"
             "else\n"
             "%(clean)s"
@@ -653,6 +693,9 @@ class GatewayService:
             "fi\nfi\n"
             % {
                 "root": q(cl.root), "d": q(d), "cwd": q(cwd), "clean": clean, "ops": q(ops),
+                "dirs": " ".join(q(p) for p, _ in cl.dirs),
+                "need": " ".join(q(p) for p, m in cl.dirs
+                                 if cwd_mode == remote_dirs.RO or m == remote_dirs.RW),
                 "keep": KEEP_DAYS, "tag": tag, "b64": b64, "runner": runner,
                 "shell": ex.shell, "wait": int(round(wait)),
             }
@@ -757,7 +800,7 @@ class GatewayService:
             _, cl, ex = self._cluster(p.name, head)
             if tail and not SAFE_PATH.match(tail):
                 raise GatewayError("bad_path", path=text)
-            path = self._remote_path(p.name, cl, tail or cl.root)
+            path, _ = self._remote_path(p.name, cl, tail or cl.root)
             if tail.endswith("/") and path != "/":
                 path += "/"
             return {"cluster": head, "path": path, "spec": ex.rsync_spec(path),
@@ -816,7 +859,7 @@ class GatewayService:
         if b["cluster"] is not None:
             self._verify_remote_path(
                 p.clusters[b["cluster"]], b["path"].rstrip("/") or "/", dst,
-                must_exist=False, outside_code="remote_outside",
+                must_exist=False, outside_code="remote_outside", write=True,
             )
         size = self._size(a)
         args = dict(src=src, dst=dst, exclude=exclude, timeout_s=timeout_s,

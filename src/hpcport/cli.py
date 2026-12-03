@@ -274,7 +274,11 @@ def _cmd_project(args) -> None:
     if args.sub == "list":
         r = _api(port, "GET", "/api/projects")
         for p in r["projects"]:
-            clusters = ", ".join("%s:%s" % (k, v["root"]) for k, v in p["clusters"].items()) or "-"
+            clusters = ", ".join(
+                "%s:%s" % (k, v["root"]) + "".join(
+                    " +%s(%s)" % (e["path"], e["mode"]) for e in v.get("extra_roots") or ())
+                for k, v in p["clusters"].items()
+            ) or "-"
             print("%-18s local=%s  clusters=%s" % (p["project"], p.get("local_dir") or "-", clusters))
         return
     local_dir = str(Path(args.dir).resolve()) if args.dir else str(Path.cwd().resolve())

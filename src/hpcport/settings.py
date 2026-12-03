@@ -650,7 +650,8 @@ class SettingsService:
                 if name in proj.clusters:
                     prev_cl = proj.clusters[name]
                     proj.clusters[name] = Cluster.from_preset(
-                        parsed, prev_cl.root, max_jobs=proj.cluster_overrides.get(name)
+                        parsed, prev_cl.root, max_jobs=proj.cluster_overrides.get(name),
+                        extra_roots=prev_cl.extra_roots,
                     )
                     self.notify(pname, "preset_updated", "cluster:" + name,
                                 {"cluster": name, "version": version})

@@ -24,6 +24,7 @@ from pathlib import Path
 
 from . import versions
 from .db import read_retired_project_names
+from .remote_dirs import MODES, RO, RW, SAFE_PATH, inside
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -83,10 +84,18 @@ class ClusterPreset:
 
 
 @dataclass(frozen=True)
+class ExtraRoot:
+    """An extra remote directory a project may use besides its remote root."""
+    path: str
+    mode: str                           # "rw" | "ro"
+
+
+@dataclass(frozen=True)
 class Cluster:
-    """A cluster preset attached to a specific project with its remote root."""
+    """A cluster preset attached to a specific project with its remote directories."""
     name: str
     root: str
+    extra_roots: tuple[ExtraRoot, ...] = ()
     connect: str = "ssh"
     host: str | None = None
     scheduler: str = "slurm"
@@ -103,12 +112,19 @@ class Cluster:
     extra_paths: tuple[str, ...] = ()
     gateway_allow: tuple[str, ...] = ()
 
+    @property
+    def dirs(self) -> tuple[tuple[str, str], ...]:
+        """(path, mode) of the remote root followed by the extra directories."""
+        return ((self.root, RW),) + tuple((e.path, e.mode) for e in self.extra_roots)
+
     @classmethod
     def from_preset(cls, preset: ClusterPreset, root: str,
-                    max_jobs: int | None = None) -> Cluster:
+                    max_jobs: int | None = None,
+                    extra_roots: tuple[ExtraRoot, ...] = ()) -> Cluster:
         return cls(
             name=preset.name,
             root=root.rstrip("/") or "/",
+            extra_roots=tuple(extra_roots),
             connect=preset.connect,
             host=preset.host,
             scheduler=preset.scheduler,
@@ -457,13 +473,15 @@ def _parse_project(name: str, d: dict, path: str,
         if not os.path.isabs(root) or root.rstrip("/") == "":
             raise ConfigError("%s: clusters.%s.root must be an absolute path other than /"
                               % (path, cname))
-        _only_keys(spec, ("root", "max_jobs"), "%s: clusters.%s" % (path, cname))
+        _only_keys(spec, ("root", "max_jobs", "extra_roots"), "%s: clusters.%s" % (path, cname))
         mj = spec.get("max_jobs")
         if mj is not None and (not isinstance(mj, int) or isinstance(mj, bool) or mj < 1):
             raise ConfigError("%s: clusters.%s.max_jobs must be a positive integer" % (path, cname))
+        extras = _parse_extra_roots(spec.get("extra_roots"), root.rstrip("/"),
+                                    "%s: clusters.%s.extra_roots" % (path, cname))
         preset = (presets[cname] if presets is not None and cname in presets
                   else load_preset(cname))
-        clusters[cname] = Cluster.from_preset(preset, root, max_jobs=mj)
+        clusters[cname] = Cluster.from_preset(preset, root, max_jobs=mj, extra_roots=extras)
         overrides[cname] = mj
 
     wake_d = d.get("wake") or {}
@@ -528,6 +546,39 @@ def _parse_project(name: str, d: dict, path: str,
         submit=submit,
         gateway=gateway,
     )
+
+
+def _parse_extra_roots(raw, root: str, where: str) -> tuple[ExtraRoot, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigError("%s must be a list of {path, mode} mappings" % where)
+    extras: list[ExtraRoot] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ConfigError("%s must be a list of {path, mode} mappings" % where)
+        _only_keys(item, ("path", "mode"), where)
+        p, mode = item.get("path"), item.get("mode")
+        if mode not in MODES:
+            raise ConfigError("%s: mode of %r must be one of %s" % (where, p, ", ".join(MODES)))
+        if not isinstance(p, str):
+            raise ConfigError("%s: path must be a string" % where)
+        norm = p.rstrip("/")
+        if (not norm.startswith("/") or any(c in ("", ".", "..") for c in norm.split("/")[1:])
+                or not SAFE_PATH.match(norm)):
+            raise ConfigError("%s: %r must be an absolute path other than /, without '.', '..' "
+                              "or empty components, using only letters, digits and . _ / @ %% + "
+                              "= , -" % (where, p))
+        extras.append(ExtraRoot(norm, mode))
+    # A directory inside another one that already grants at least its access adds
+    # nothing and would only suggest a protection that does not exist.
+    dirs = [(root, RW)] + [(e.path, e.mode) for e in extras]
+    for i, (p, mode) in enumerate(dirs[1:], 1):
+        for j, (base, base_mode) in enumerate(dirs):
+            if j != i and inside(base, p) and (base_mode == RW or mode == RO):
+                what = "the remote root" if j == 0 else "%s (%s)" % (base, base_mode)
+                raise ConfigError("%s: %s (%s) is already covered by %s" % (where, p, mode, what))
+    return tuple(extras)
 
 
 # The stdio bridge tells the daemon its working directory in HTTP headers.
@@ -609,6 +660,8 @@ def project_to_dict(p: Project) -> dict:
         entry: dict = {"root": cl.root}
         if p.cluster_overrides.get(cname) is not None:
             entry["max_jobs"] = p.cluster_overrides[cname]
+        if cl.extra_roots:
+            entry["extra_roots"] = [{"path": e.path, "mode": e.mode} for e in cl.extra_roots]
         clusters[cname] = entry
     d["clusters"] = clusters
     d["wake"] = dataclasses.asdict(p.wake)

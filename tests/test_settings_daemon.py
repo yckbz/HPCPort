@@ -250,10 +250,10 @@ def test_update_project_preserves_null_submit_limits_and_blocks_busy_cluster_pat
     finally:
         d.gateway.stop("p1", op["op"]["id"], by="user")
     # Once op ended, removing cluster via update_project succeeds and clears stale root meta
-    d.jobs.note_root("p1", "bare1", str(remote / "p1_b"))
+    d.jobs.note_roots("p1", "bare1", {str(remote / "p1_bare"): str(remote / "p1_b")})
     d.settings.update_project("p1", {"clusters": {"bare1": None}})
     assert "bare1" not in d.projects["p1"].clusters
-    assert d.jobs._real_root("p1", "bare1") is None
+    assert d.jobs._real_dirs("p1", "bare1") == {}
 
 
 def test_busy_checks_cover_disk_edits_restores_and_preset_proposals(hpc_home, tmp_path):
