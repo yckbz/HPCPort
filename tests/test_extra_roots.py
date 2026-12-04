@@ -460,6 +460,59 @@ def test_duplicate_detection_survives_removing_the_recorded_alias(hpc_home, tmp_
     assert e.value.code == "duplicate"
     assert d.db.one("SELECT COUNT(*) AS n FROM jobs")["n"] == 1
 
+def test_registered_jobs_keep_using_the_directory_resolved_at_submission(hpc_home, tmp_path):
+    import re
+    from pathlib import Path
+
+    from hpcport.executor import LocalExecutor, Result
+
+    d, ex, _, _, scratch, _ = _setup(hpc_home, tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(scratch)
+    d.settings.update_project("p1", {"clusters": {"hpc": {"extra_roots": [
+        {"path": str(alias), "mode": "rw"}, {"path": str(other), "mode": "rw"}]}}})
+    real_run = ex.run
+
+    def run(cmd, *a, **kw):
+        # Like real sbatch: the wrapper must exist where the submission runs
+        if "sbatch --parsable" in cmd:
+            wd = re.search(r"cd -- (\S+)", cmd).group(1).strip("'\"")
+            wrapper = re.search(r"\.hpcport/job\d+_[0-9a-f]+\.sh", cmd).group(0)
+            if not (Path(wd) / wrapper).is_file():
+                return Result(1, "", "sbatch: error: Unable to open file " + wrapper)
+        if "@@HPCP_REC_" in (kw.get("input") or ""):
+            # The fake Slurm only parses quoted paths here; the .sid branch needs plain bash
+            return LocalExecutor.run(ex, cmd, *a, **kw)
+        return real_run(cmd, *a, **kw)
+
+    ex.run = run
+    _write_script(scratch / "s.sh", partition="debug")
+    _write_script(scratch / "t.sh", partition="debug")
+    r = d.jobs.submit("p1", "hpc", str(alias), ["s.sh"], desc="a", wait_s=0)
+    r2 = d.jobs.submit("p1", "hpc", str(alias), ["t.sh"], desc="b", wait_s=0)
+    assert r["approval"] is not None and r2["approval"] is not None
+    # The alias now leads elsewhere while both jobs wait for approval
+    alias.unlink()
+    alias.symlink_to(other)
+
+    with d.lock:
+        d.approvals.decide(r["approval"], True)
+    d.jobs.dispatch_wanted()
+    job = d.db.one("SELECT * FROM jobs WHERE script = 's.sh'")
+    assert job["state"] == "queued", job["error"]
+    assert job["workdir"] == str(alias)  # still shown as configured
+    assert "#SBATCH" in d.jobs.read_job_files(job["id"])["script"]
+
+    # Cancelling a job whose dispatch is uncertain finds its .sid where it was written
+    pending = d.db.one("SELECT * FROM jobs WHERE script = 't.sh'")
+    d.db.run("UPDATE jobs SET dispatch_attempted = 1 WHERE id = ?", (pending["id"],))
+    stem = "job%d_%s" % (pending["id"], pending["dispatch_token"])
+    (scratch / ".hpcport" / (stem + ".sid")).write_text("4242\n", encoding="utf-8")
+    pending["dispatch_attempted"] = 1
+    assert d.jobs._reconcile_uncertain("hpc", [pending]) == {pending["id"]: "4242"}
+
 def test_workdir_is_spelled_through_a_read_write_directory(hpc_home, tmp_path):
     d, _, _, _, _, _ = _setup(hpc_home, tmp_path)
     store = tmp_path / "store"

@@ -66,6 +66,14 @@ def _job_stem(job_id: int, token: str | None) -> str:
     return "job%d_%s" % (job_id, token) if token else "job%d" % job_id
 
 
+def _job_dir(j: dict) -> str:
+    """Where a registered job's files are on the server: its workdir as resolved
+    at submission, where its wrapper, .sid and hook files were written. The
+    configured spelling (`workdir`, shown to agents and users) may later lead
+    elsewhere if a symlink changes; jobs recorded before have only that."""
+    return j.get("real_workdir") or j["workdir"]
+
+
 def _total(values) -> float | None:
     values = list(values)
     return None if any(v is None for v in values) else float(sum(values))
@@ -594,7 +602,7 @@ class JobService:
                         "( flock -x 9 && __hpcp_sub ) 9>%s; "
                         "else __hpcp_sub; fi"
                         ")"
-                        % (q(j["workdir"]), q(sid_rel), q(sid_rel), squeue_check,
+                        % (q(_job_dir(j)), q(sid_rel), q(sid_rel), squeue_check,
                            q(wrapper_rel), q(sid_rel), q(sid_rel), q(sid_rel), q(lock_rel))
                     )
                     r = ex.run(cmd)
@@ -823,7 +831,7 @@ class JobService:
         lines: list[str] = []
         for j in unc_jobs:
             stem = _job_stem(j["id"], j.get("dispatch_token"))
-            hook_abs = "%s/%s" % (j["workdir"], HOOK_DIR)
+            hook_abs = "%s/%s" % (_job_dir(j), HOOK_DIR)
             sid_path = "%s/%s.sid" % (hook_abs, stem)
             lock_path = "%s/%s.lock" % (hook_abs, stem)
             lines.append(
@@ -1180,7 +1188,7 @@ class JobService:
         mark = "@@HPCP_%s" % secrets.token_hex(6)
         parts = []
         for j in rest:
-            base = "%s/%s/%s" % (j["workdir"], HOOK_DIR, j["slurm_id"])
+            base = "%s/%s/%s" % (_job_dir(j), HOOK_DIR, j["slurm_id"])
             parts.append(
                 "printf '%s J %s\\n'; cat %s %s_*.start 2>/dev/null; printf '\\n%s E\\n'; "
                 "cat %s %s_*.end 2>/dev/null; printf '\\n%s C\\n'; "
@@ -1365,7 +1373,7 @@ class JobService:
         q = shlex.quote
         sid = j["slurm_id"] or ""
         mark = "@@HPCP_%s" % secrets.token_hex(6)
-        script_path = "%s/%s" % (j["workdir"], j["script"])
+        script_path = "%s/%s" % (_job_dir(j), j["script"])
         cmd = [
             "printf '%s SCRIPT\\n'" % mark,
             "head -c %d -- %s 2>/dev/null || true" % (max_bytes, q(script_path)),
@@ -1374,7 +1382,7 @@ class JobService:
         if sid:
             # Resolve StdOut from scontrol if available, fallback to slurm-<id>.out or array slurm-<id>_*.out
             cmd += [
-                "cd -- %s 2>/dev/null || true" % q(j["workdir"]),
+                "cd -- %s 2>/dev/null || true" % q(_job_dir(j)),
                 "f=$(scontrol show job %s 2>/dev/null | tr ' ' '\\n' | "
                 "awk -F= '/^StdOut=/{print $2; exit}')" % q(sid),
                 "if [ -z \"$f\" ] || [ ! -f \"$f\" ]; then",
@@ -1421,7 +1429,7 @@ class JobService:
                         and raw_err.lower() not in ("none", "/dev/null"))
             if want_out or want_err:
                 mark2 = "@@HPCP_%s" % secrets.token_hex(6)
-                fb_cmd = ["cd -- %s 2>/dev/null || true" % q(j["workdir"]), "f=''"]
+                fb_cmd = ["cd -- %s 2>/dev/null || true" % q(_job_dir(j)), "f=''"]
                 if want_out:
                     pat_out = self._expand_log_pattern(raw_out, sid, job_name)
                     fb_cmd += [
