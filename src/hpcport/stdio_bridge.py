@@ -18,6 +18,7 @@ import fcntl
 import json
 import os
 import secrets
+import signal
 import subprocess
 import sys
 import time
@@ -32,6 +33,8 @@ from . import config
 _MODERN_PROTOCOL_VERSION = "2026-07-28"
 # Deadline for reopening an expired daemon session (both handshake requests).
 _REOPEN_TIMEOUT_S = 30.0
+# Deadline for cancelling in-flight requests when the client goes away.
+_EXIT_CANCEL_TIMEOUT_S = 1.5
 
 
 def _daemon_alive(port: int) -> bool:
@@ -212,6 +215,9 @@ async def _run_bridge(url: str, cwd: str | None = None) -> None:
     # a cancelled request is never resent on a reopened session.
     legacy_pending: set[int | str] = set()
     legacy_cancelled: set[int | str] = set()
+    # Set once the client is gone: from then on nothing more is sent to the daemon
+    # but the cancels for what is already in flight.
+    closing = False
     client_id = "stdio-" + secrets.token_hex(8)
     write_lock = asyncio.Lock()
     in_flight: set[asyncio.Task[None]] = set()
@@ -267,6 +273,8 @@ async def _run_bridge(url: str, cwd: str | None = None) -> None:
         """
         nonlocal session_id, legacy_version, reopen_failures
         async with reopen_lock:
+            if closing:
+                return None
             if session_id != stale:
                 # Already replaced by a concurrent request or by the client itself.
                 return session_id
@@ -373,6 +381,10 @@ async def _run_bridge(url: str, cwd: str | None = None) -> None:
 
         try:
             while True:
+                if closing:
+                    # Covers a first send held back by the handshake and a
+                    # resend after a reopen: the client will read no reply.
+                    return
                 sent_session = None if modern else headers.get("Mcp-Session-Id")
                 failures_seen = reopen_failures
                 expired: tuple[int, str, str] | None = None
@@ -394,7 +406,7 @@ async def _run_bridge(url: str, cwd: str | None = None) -> None:
                     return
                 may_reopen = False
                 fresh = await reopen_session(client, sent_session, failures_seen)
-                if cancelled():
+                if closing or cancelled():
                     # The client gave up on this request; it expects no reply.
                     return
                 if fresh is None:
@@ -417,6 +429,39 @@ async def _run_bridge(url: str, cwd: str | None = None) -> None:
                     "error": {"code": -32603, "message": "HPCPort bridge error: %s" % e},
                 }))
 
+    async def cancel_in_flight(client: httpx.AsyncClient) -> None:
+        """Cancel at the daemon the legacy requests still in flight; the client is gone.
+
+        The daemon does not notice a dropped connection by itself, so without
+        this a blocking `wait_for` would hold its thread for its full `wait_s`
+        and hand any result to a closed connection. Cancelled, it stops at once
+        and its result arrives as a notice instead. Requests not sent yet, or
+        waiting to be resent on a reopened session, are never sent.
+        """
+        nonlocal closing
+        closing = True
+        sid = session_id
+        ids = [i for i in legacy_pending if i not in legacy_cancelled]
+        legacy_cancelled.update(legacy_pending)
+        if sid is None or not ids:
+            return
+
+        async def cancel(request_id: int | str) -> None:
+            note = {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                    "params": {"requestId": request_id}}
+            headers, _ = build_forward_headers(note, session_id=sid, cwd=cwd,
+                                               client_id=client_id)
+            if legacy_version is not None:
+                headers.setdefault("MCP-Protocol-Version", legacy_version)
+            await client.post(url, content=json.dumps(note).encode("utf-8"), headers=headers)
+
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(cancel(i) for i in ids), return_exceptions=True),
+                _EXIT_CANCEL_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            pass
+
     def request_done(task: asyncio.Task[None], request_id: int | str | None,
                      legacy_id: int | str | None) -> None:
         in_flight.discard(task)
@@ -427,6 +472,32 @@ async def _run_bridge(url: str, cwd: str | None = None) -> None:
             legacy_cancelled.discard(legacy_id)
 
     async with httpx.AsyncClient(trust_env=False, timeout=None) as client:
+        loop = asyncio.get_running_loop()
+        terminating: list[asyncio.Task[None]] = []
+
+        def die_by_sigterm() -> None:
+            # Restore the default action and re-raise, so the process ends
+            # exactly as it would have without this handler.
+            loop.remove_signal_handler(signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        async def cancel_then_die() -> None:
+            try:
+                await cancel_in_flight(client)
+            finally:
+                die_by_sigterm()
+
+        def on_sigterm() -> None:
+            if terminating:  # a second SIGTERM: stop waiting
+                die_by_sigterm()
+                return
+            terminating.append(asyncio.ensure_future(cancel_then_die()))
+
+        try:
+            loop.add_signal_handler(signal.SIGTERM, on_sigterm)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass  # not the main thread: keep the default action
+
         try:
             while line := await asyncio.to_thread(sys.stdin.readline):
                 raw = line.strip()
@@ -469,10 +540,14 @@ async def _run_bridge(url: str, cwd: str | None = None) -> None:
                 task.add_done_callback(partial(request_done, request_id=tracked_id,
                                                legacy_id=legacy_id))
         finally:
-            tasks = tuple(in_flight)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                # stdin closed: the client is gone.
+                await cancel_in_flight(client)
+            finally:
+                tasks = tuple(in_flight)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def serve_stdio(project: str | None = None, port: int | None = None) -> int:

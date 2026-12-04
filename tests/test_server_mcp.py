@@ -1292,7 +1292,7 @@ def _fake_session_daemon():
 
     state = {"live": set(), "count": 0, "init_fail": False, "init_delay": 0.0,
              "ready_delay": 0.0, "stale_delay": 0.0, "version": "2025-11-25",
-             "always_404": False, "received": []}
+             "always_404": False, "cancel_delay": 0.0, "received": []}
 
     async def health(request):
         return JSONResponse({"ok": True})
@@ -1301,6 +1301,8 @@ def _fake_session_daemon():
         msg = await request.json()
         sid = request.headers.get("mcp-session-id")
         state["received"].append((msg.get("method"), msg.get("id"), sid, msg.get("params")))
+        if msg.get("method") == "notifications/cancelled" and state["cancel_delay"]:
+            await asyncio.sleep(state["cancel_delay"])
         if msg.get("method") == "initialize":
             if sid is not None:
                 return PlainTextResponse("initialize must not carry a session", status_code=400)
@@ -1525,6 +1527,37 @@ def test_stdio_bridge_reopen_honours_cancel_and_deadline(hpc_home):
         asyncio.run(exercise(port))
 
 
+@pytest.mark.parametrize("how", ["stdin_closed", "sigterm"])
+def test_bridge_exit_never_resends_a_request_held_for_a_reopen(hpc_home, how):
+    """A request whose session is being reopened as the client leaves is never sent again."""
+    import signal
+
+    app, state = _fake_session_daemon()
+    received = state["received"]
+
+    async def exercise(port):
+        async with _stdio_process(port, hpc_home) as proc:
+            await _stdio_open(proc)
+            # The reopen completes while the exit cancels are still in flight.
+            state["live"].clear()
+            state["init_delay"] = 0.3
+            state["cancel_delay"] = 1.0
+            await _stdio_send(proc, id=2, method="tools/call",
+                              params={"name": "submit", "arguments": {}})
+            await _until(lambda: any(m == "initialize" and i != 1 for m, i, _, _ in received),
+                         3, "the bridge never tried to reopen")
+            if how == "stdin_closed":
+                proc.stdin.close()
+            else:
+                proc.send_signal(signal.SIGTERM)
+            code = await asyncio.wait_for(proc.wait(), 5)
+            assert code == (0 if how == "stdin_closed" else -signal.SIGTERM)
+            assert [s for m, i, s, _ in received if i == 2] == ["s1"]
+
+    with _live_mcp_server(app) as port:
+        asyncio.run(exercise(port))
+
+
 async def _until(predicate, timeout_s, what):
     deadline = time.monotonic() + timeout_s
     while not predicate():
@@ -1647,6 +1680,38 @@ async def _blocking_wait_for(proc, d, op, req_id=2, wait_s=1500):
         "arguments": {"groups": [{"items": ["op:%d" % op]}], "wait_s": wait_s}})
     await _until(lambda: set(d.waits._sync_waiters) - armed, 5, "wait_for never blocked")
     return next(iter(set(d.waits._sync_waiters) - armed))
+
+
+@pytest.mark.parametrize("how", ["stdin_closed", "sigterm"])
+def test_bridge_exit_cancels_blocking_wait_for(hpc_home, tmp_path, how):
+    """The daemon does not notice a dropped client, so the bridge cancels its requests on exit."""
+    import signal
+
+    d, _, app, _, _, _ = _make_app(hpc_home, tmp_path)
+    op = d.gateway.exec("demo", "bare1", "sleep 30", background=True)["op"]["id"]
+
+    async def exercise(port):
+        async with _stdio_process(port, hpc_home) as proc:
+            await _stdio_open(proc)
+            wid = await _blocking_wait_for(proc, d, op)
+            started = time.monotonic()
+            if how == "stdin_closed":
+                proc.stdin.close()
+            else:
+                proc.send_signal(signal.SIGTERM)
+            await _until(lambda: wid not in d.waits._sync_waiters, 3,
+                         "the daemon kept blocking for a client that is gone")
+            code = await asyncio.wait_for(proc.wait(), 5)
+            assert time.monotonic() - started < 3
+            assert code == (0 if how == "stdin_closed" else -signal.SIGTERM)
+            # The wait itself stays active; its result will arrive as a notice.
+            assert d.db.one("SELECT state FROM waits WHERE id = ?", (wid,))["state"] == "active"
+
+    try:
+        with _live_mcp_server(app) as port:
+            asyncio.run(exercise(port))
+    finally:
+        d.gateway.stop("demo", op, by="user")
 
 
 def test_wait_for_never_queues_for_a_wait_thread(hpc_home, tmp_path):
