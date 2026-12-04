@@ -13,6 +13,7 @@ Routes:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hmac
 import json
 import logging
@@ -20,6 +21,8 @@ import os
 import shlex
 import shutil
 import sys
+import threading
+import time
 from contextlib import asynccontextmanager
 from hashlib import sha256
 from pathlib import Path
@@ -139,7 +142,8 @@ def build_mcp(daemon) -> MCPServer:
         return messages.with_notices(text, unread)
 
     async def run_tool(ctx: Context, tool: str, args: dict, fn,
-                       locked: bool = False, needs_project: bool = True) -> CallToolResult:
+                       locked: bool = False, needs_project: bool = True,
+                       executor=None) -> CallToolResult:
         proj, skey = _project_and_session(ctx, daemon)
         loop = asyncio.get_running_loop()
         on_tick = make_progress_cb(ctx, loop)
@@ -161,7 +165,11 @@ def build_mcp(daemon) -> MCPServer:
                 return call()
 
         try:
-            text = await asyncio.to_thread(invoke)
+            if executor is None:
+                text = await asyncio.to_thread(invoke)
+            else:
+                text = await loop.run_in_executor(
+                    executor, contextvars.copy_context().run, invoke)
             is_err, res_tag = False, "ok"
         except NeedsApproval as e:
             text = messages.gate_result(e)
@@ -318,10 +326,31 @@ def build_mcp(daemon) -> MCPServer:
         note: Annotated[str, arg(P.ARG_NOTE)] = "",
     ) -> CallToolResult:
         """Non-Tasks fallback: register wait, short-wait up to 180s with progress heartbeats,
-        then leave background monitoring + notices active."""
+        then leave background monitoring + notices active.
+
+        A blocking call runs on a reserved thread of the waits' own pool; a call
+        that does not block, or finds every thread taken, runs on the default
+        pool and returns without blocking rather than queueing. If the call is
+        abandoned (client cancel), the blocking ends at once, and a result that
+        fired but can no longer be returned is delivered as a notice.
+        """
         plain = None if groups is None else [g.model_dump() for g in groups]
         args = dict(groups=plain, fail_frac=fail_frac, timeout_h=timeout_h,
                     wait_s=wait_s, note=note)
+        stop = threading.Event()
+        handoff = threading.Lock()
+        taken: list[dict] = []
+        # Decide up front whether this call blocks, so a call that does not
+        # never waits for a wait-pool thread. A project's `wake` policy is a
+        # frozen object swapped whole, so reading it without the lock is safe;
+        # `fn` re-reads it under the lock for the actual wait.
+        proj, _ = _project_and_session(ctx, daemon)
+        project = daemon.projects.get(proj) if proj else None
+        if wait_s is not None:
+            blocks = float(wait_s) > 0
+        else:
+            blocks = project is not None and project.wake.default_wait_s > 0
+        slot = daemon.waits.reserve_sync_slot() if blocks else None
 
         def fn(p, s, tick):
             with daemon.lock:
@@ -331,15 +360,43 @@ def build_mcp(daemon) -> MCPServer:
                 daemon.waits.arm_sync_wait(w["id"])
                 eff_wait = (daemon.projects[p].wake.default_wait_s if wait_s is None
                             else max(0.0, min(float(wait_s), 180.0)))
-            fired = daemon.waits.wait_sync(w["id"], eff_wait, on_tick=tick)
+                if slot is None:
+                    eff_wait = 0.0
+            started = time.monotonic()
+            fired = daemon.waits.wait_sync(w["id"], eff_wait, on_tick=tick, stop=stop)
             if fired is not None:
-                return messages.wait_fired(fired, daemon)
+                # Decide under `handoff` who delivers the result; the abandoning
+                # side takes `handoff` on the event loop, so hold it only briefly.
+                with handoff:
+                    keep = not stop.is_set()
+                    if keep:
+                        taken.append(fired)
+                if keep:
+                    return messages.wait_fired(fired, daemon)
+                daemon.waits.notify_fired(fired)
+                return ""
             with daemon.lock:
                 row = daemon.db.one("SELECT * FROM waits WHERE id = ?", (w["id"],))
                 prog = daemon.waits.progress_message(row) if row else "running"
-            return messages.wait_still_running(w["id"], eff_wait, prog)
+            return messages.wait_still_running(w["id"], time.monotonic() - started, prog)
 
-        return await run_tool(ctx, "wait_for", args, fn)
+        finished = False
+        try:
+            result = await run_tool(ctx, "wait_for", args, fn, executor=slot)
+            finished = True
+            return result
+        finally:
+            if slot is not None:
+                slot.release_unused()
+            if not finished:
+                with handoff:
+                    stop.set()
+                    lost = list(taken)
+                daemon.waits.wake_sync_waiters()
+                for body in lost:
+                    # Taken just before the call was abandoned: nobody will read it.
+                    asyncio.get_running_loop().run_in_executor(
+                        None, daemon.waits.notify_fired, body)
 
     # ---------------------------------------------------------------- info, preset & dashboard
     @tool("info", P.TOOL_INFO)

@@ -10,8 +10,8 @@ Also triggers on batch failure rate > fail_frac (once per batch) and timeout_h.
 
 For MCP clients supporting `io.modelcontextprotocol/tasks`, each wait backs a
 durable row in `mcp_tasks`. For other clients, wait_sync() short-waits up to
-180s (with progress heartbeats) and falls back to background monitoring plus
-automatic notice delivery on subsequent tool calls.
+180s (with progress heartbeats) on its own thread pool and falls back to
+background monitoring plus automatic notice delivery on subsequent tool calls.
 """
 
 from __future__ import annotations
@@ -21,11 +21,41 @@ import math
 import secrets
 import threading
 import time
+from concurrent.futures import Executor, ThreadPoolExecutor
 
 PRIORITIES = (0, 1, 2)
 TICK_S = 15.0
+# Blocking waits get their own threads so they never starve the default pool,
+# which serves every other tool call and the daemon's polling loop.
+SYNC_WAIT_THREADS = 32
 DEFAULT_POLL_INTERVAL_MS = 15000
 DEFAULT_TTL_MS = 7 * 24 * 3600 * 1000
+
+
+class _ReservedSlot(Executor):
+    """Runs one call on the wait pool and frees its reserved slot when the call ends."""
+
+    def __init__(self, waits: "Waits"):
+        self._waits = waits
+        self._used = False
+
+    def submit(self, fn, /, *args, **kwargs):
+        if self._used:
+            raise RuntimeError("a reserved wait slot runs a single call")
+        self._used = True
+        try:
+            fut = self._waits.sync_pool().submit(fn, *args, **kwargs)
+        except BaseException:
+            self._waits._free_slot()
+            raise
+        fut.add_done_callback(lambda _f: self._waits._free_slot())
+        return fut
+
+    def release_unused(self) -> None:
+        """Free the slot if no call was ever submitted with it."""
+        if not self._used:
+            self._used = True
+            self._waits._free_slot()
 
 
 class WaitError(Exception):
@@ -63,6 +93,11 @@ class WaitService:
         self.now = clock
         self._cond = threading.Condition()
         self._sync_waiters: dict[int, dict | None] = {}
+        self._released = threading.Event()
+        self._sync_pool: ThreadPoolExecutor | None = None
+        self._pool_lock = threading.Lock()
+        self.sync_threads = SYNC_WAIT_THREADS
+        self._slots_used = 0
         self.on_change = lambda project=None: None
 
     # ------------------------------------------------------------------ notices
@@ -376,8 +411,57 @@ class WaitService:
         with self._cond:
             self._sync_waiters[wait_id] = None
 
-    def wait_sync(self, wait_id: int, wait_s: float, on_tick=None) -> dict | None:
+    def sync_pool(self) -> ThreadPoolExecutor:
+        """Thread pool reserved for blocking `wait_sync` calls; use it via `reserve_sync_slot()`."""
+        with self._pool_lock:
+            if self._sync_pool is None:
+                self._sync_pool = ThreadPoolExecutor(
+                    max_workers=self.sync_threads, thread_name_prefix="hpcport-wait")
+            return self._sync_pool
+
+    def reserve_sync_slot(self) -> _ReservedSlot | None:
+        """Reserve a wait-pool thread for one blocking call, or None if all are taken.
+
+        Never handing out more slots than the pool has threads means a blocking
+        call starts at once instead of queueing behind other waits.
+        """
+        with self._pool_lock:
+            if self._slots_used >= self.sync_threads:
+                return None
+            self._slots_used += 1
+        return _ReservedSlot(self)
+
+    def _free_slot(self) -> None:
+        with self._pool_lock:
+            self._slots_used -= 1
+
+    def wake_sync_waiters(self) -> None:
+        """Make every blocked `wait_sync` re-check its state now."""
+        with self._cond:
+            self._cond.notify_all()
+
+    def notify_fired(self, body: dict) -> None:
+        """Deliver a fired wait's result as a notice (its blocking caller is gone)."""
+        self.notify(body["project"], "wait_" + body["reason"],
+                    "wait:%d" % body["wait_id"], body)
+
+    def release_sync_waits(self) -> None:
+        """End every blocking wait now and from now on (daemon shutting down).
+
+        The waits stay active and keep being monitored, so a restarted daemon
+        delivers their results as notices.
+        """
+        self._released.set()
+        self.wake_sync_waiters()
+
+    def wait_sync(self, wait_id: int, wait_s: float, on_tick=None,
+                  stop: threading.Event | None = None) -> dict | None:
         """Wait outside state lock up to min(wait_s, 180)s for wait_id to fire.
+
+        Returns early once `stop` is set (the caller gave up; set it, then call
+        `wake_sync_waiters()`), with the result if the wait fired meanwhile: a
+        caller that gave up passes that to `notify_fired()` so it is not lost.
+        Later firings of the disarmed wait are delivered as notices as usual.
 
         Lock order invariant: NEVER acquire `self.lock` while holding `self._cond`
         (evaluate() acquires `self.lock` -> `self._cond`), and NEVER invoke
@@ -391,6 +475,9 @@ class WaitService:
                 self._sync_waiters[wait_id] = None
 
         while True:
+            if stop is not None and stop.is_set():
+                with self._cond:
+                    return self._sync_waiters.pop(wait_id, None)
             # 1. Check in-memory wakeup first without acquiring self.lock
             with self._cond:
                 val = self._sync_waiters.get(wait_id)
@@ -411,12 +498,13 @@ class WaitService:
                     return None
 
             left = deadline - time.monotonic()
-            if left <= 0:
+            if left <= 0 or self._released.is_set():
                 with self._cond:
                     return self._sync_waiters.pop(wait_id, None)
 
             with self._cond:
-                if self._sync_waiters.get(wait_id) is None:
+                if (self._sync_waiters.get(wait_id) is None and not self._released.is_set()
+                        and not (stop is not None and stop.is_set())):
                     self._cond.wait(min(left, TICK_S))
                 val = self._sync_waiters.get(wait_id)
                 if val is not None:

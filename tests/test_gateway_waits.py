@@ -397,3 +397,57 @@ def test_oversized_transfer_asks_for_approval(hpc_home, tmp_path):
         d.gateway.transfer("p1", "big.bin", "bare1:big.bin")
     row = d.approvals.get(na.value.answer["approval"])
     assert "exceeds limit 0 GB" in row["summary"]
+
+
+def test_wait_sync_stop_and_release_end_blocking_at_once(hpc_home, tmp_path):
+    d, _, _, _ = _setup_gateway(hpc_home, tmp_path)
+    op = d.gateway.exec("p1", "bare1", "sleep 30", background=True)["op"]["id"]
+
+    def blocked_wait(stop=None):
+        with d.lock:
+            w = d.waits.register("p1", "s", groups=[{"items": ["op:%d" % op]}],
+                                 replace_existing=False)
+            d.waits.arm_sync_wait(w["id"])
+        out = []
+        t = threading.Thread(target=lambda: out.append(
+            d.waits.wait_sync(w["id"], 1500.0, stop=stop)), daemon=True)
+        t.start()
+        time.sleep(0.2)
+        assert t.is_alive()
+        return w["id"], t, out
+
+    # 1. A caller that gives up ends the blocking at once; the wait stays active
+    #    and disarmed, so a later firing becomes a notice.
+    stop = threading.Event()
+    wid, t, out = blocked_wait(stop)
+    stop.set()
+    d.waits.wake_sync_waiters()
+    t.join(timeout=1.0)
+    assert not t.is_alive() and out == [None]
+    assert wid not in d.waits._sync_waiters
+    assert d.db.one("SELECT state FROM waits WHERE id = ?", (wid,))["state"] == "active"
+
+    # 2. A result that fired as the caller gave up is handed back, not dropped.
+    stop2 = threading.Event()
+    wid2, t2, out2 = blocked_wait(stop2)
+    body = {"wait_id": wid2, "project": "p1", "reason": "done", "finished": ["op:%d" % op]}
+    with d.waits._cond:
+        d.waits._sync_waiters[wid2] = body
+        stop2.set()
+        d.waits._cond.notify_all()
+    t2.join(timeout=1.0)
+    assert out2 == [body]
+    d.waits.init_cursor("p1", "reader")
+    d.waits.notify_fired(body)
+    notices = d.waits.pop_notices("p1", "reader")
+    assert [(n["reason"], n["subject"]) for n in notices] == [("wait_done", "wait:%d" % wid2)]
+
+    # 3. Daemon shutdown releases every blocking wait, now and from then on.
+    wid3, t3, out3 = blocked_wait()
+    d.waits.release_sync_waits()
+    t3.join(timeout=1.0)
+    assert not t3.is_alive() and out3 == [None]
+    started = time.monotonic()
+    assert d.waits.wait_sync(wid3, 1500.0) is None
+    assert time.monotonic() - started < 1.0
+    d.gateway.stop("p1", op, by="user")

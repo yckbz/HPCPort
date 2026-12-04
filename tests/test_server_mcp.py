@@ -1525,6 +1525,221 @@ def test_stdio_bridge_reopen_honours_cancel_and_deadline(hpc_home):
         asyncio.run(exercise(port))
 
 
+async def _until(predicate, timeout_s, what):
+    deadline = time.monotonic() + timeout_s
+    while not predicate():
+        assert time.monotonic() < deadline, what
+        await asyncio.sleep(0.05)
+
+
+def test_wait_for_cancel_ends_blocking_and_result_arrives_as_notice(hpc_home, tmp_path):
+    """An agent that abandons a long `wait_for` frees its thread at once, and the result still arrives."""
+    d, _, app, _, _, _ = _make_app(hpc_home, tmp_path)
+    d.gateway.poll_s = 0.01
+    op = d.gateway.exec("demo", "bare1", "sleep 1.5", background=True)["op"]["id"]
+
+    def fire():
+        d.gateway.poll()
+        with d.lock:
+            d.waits.evaluate()
+        return d.db.one("SELECT state FROM waits WHERE id = ?", (wid,))["state"]
+
+    async def exercise(port):
+        nonlocal wid
+        async with _stdio_process(port, hpc_home) as proc:
+            await _stdio_open(proc)
+            await _stdio_send(proc, id=2, method="tools/call", params={
+                "name": "wait_for",
+                "arguments": {"groups": [{"items": ["op:%d" % op]}], "wait_s": 1500}})
+            await _until(lambda: d.waits._sync_waiters, 5, "wait_for never started blocking")
+            wid = next(iter(d.waits._sync_waiters))
+            await _stdio_send(proc, method="notifications/cancelled",
+                              params={"requestId": 2, "reason": "user interrupt"})
+            await _until(lambda: wid not in d.waits._sync_waiters, 3,
+                         "cancelled wait_for kept blocking")
+
+            deadline = time.monotonic() + 10
+            while await asyncio.to_thread(fire) != "fired":
+                assert time.monotonic() < deadline, "wait never fired"
+                await asyncio.sleep(0.1)
+            await _stdio_send(proc, id=3, method="tools/call",
+                              params={"name": "jobs", "arguments": {}})
+            reply = await _stdio_receive(proc)
+            if reply["id"] == 2:  # the SDK's own answer to the cancelled request
+                assert reply["error"]["code"] == -32800, reply
+                reply = await _stdio_receive(proc)
+            assert reply["id"] == 3, reply
+            text = reply["result"]["content"][0]["text"]
+            assert "[HPCPort notices]" in text and ("#%d" % wid) in text, text
+            await _stdio_close(proc)
+
+    wid = None
+    with _live_mcp_server(app) as port:
+        asyncio.run(exercise(port))
+
+
+@pytest.mark.parametrize("race", ["fires_while_abandoning", "fires_just_before_abandoning"])
+def test_wait_for_result_racing_an_abandon_becomes_a_notice(hpc_home, tmp_path, monkeypatch, race):
+    """A result that fires as the agent abandons `wait_for` is delivered as a notice, never lost."""
+    from hpcport import messages as messages_mod
+
+    d, _, app, _, _, _ = _make_app(hpc_home, tmp_path)
+    op = d.gateway.exec("demo", "bare1", "sleep 30", background=True)["op"]["id"]
+    seen = {}
+    real_wait_sync = d.waits.wait_sync
+    real_fired = messages_mod.wait_fired
+
+    def body_for(wait_id):
+        return {"wait_id": wait_id, "project": "demo", "note": "", "reason": "done",
+                "finished": ["op:%d" % op], "groups": [], "batches": [], "ops": [op]}
+
+    def wait_sync(wait_id, wait_s, on_tick=None, stop=None):
+        seen["wid"] = wait_id
+        if race == "fires_while_abandoning":
+            # The wait fires while the caller is giving up: the worker sees `stop`.
+            assert stop.wait(10)
+            return body_for(wait_id)
+        return body_for(wait_id)
+
+    def slow_fired(fired, daemon):
+        # The worker took the result; the call is abandoned before it returns.
+        seen["taken"] = True
+        time.sleep(1.0)
+        return real_fired(fired, daemon)
+
+    monkeypatch.setattr(d.waits, "wait_sync", wait_sync)
+    monkeypatch.setattr(messages_mod, "wait_fired", slow_fired)
+
+    async def exercise(port):
+        async with _stdio_process(port, hpc_home) as proc:
+            await _stdio_open(proc)
+            await _stdio_send(proc, id=2, method="tools/call", params={
+                "name": "wait_for",
+                "arguments": {"groups": [{"items": ["op:%d" % op]}], "wait_s": 1500}})
+            key = "taken" if race == "fires_just_before_abandoning" else "wid"
+            await _until(lambda: key in seen, 5, "wait_for never reached the race")
+            await _stdio_send(proc, method="notifications/cancelled", params={"requestId": 2})
+            await asyncio.sleep(1.5)
+            await _stdio_send(proc, id=3, method="tools/call",
+                              params={"name": "jobs", "arguments": {}})
+            reply = await _stdio_receive(proc)
+            if reply["id"] == 2:
+                assert reply["error"]["code"] == -32800, reply
+                reply = await _stdio_receive(proc)
+            assert reply["id"] == 3, reply
+            text = reply["result"]["content"][0]["text"]
+            assert "[HPCPort notices]" in text and ("#%d" % seen["wid"]) in text, text
+            await _stdio_close(proc)
+
+    try:
+        with _live_mcp_server(app) as port:
+            asyncio.run(exercise(port))
+    finally:
+        monkeypatch.setattr(d.waits, "wait_sync", real_wait_sync)
+        d.gateway.stop("demo", op, by="user")
+
+
+async def _blocking_wait_for(proc, d, op, req_id=2, wait_s=1500):
+    """Start a blocking `wait_for` on `op` through the bridge; return its wait ID once blocked."""
+    armed = set(d.waits._sync_waiters)
+    await _stdio_send(proc, id=req_id, method="tools/call", params={
+        "name": "wait_for",
+        "arguments": {"groups": [{"items": ["op:%d" % op]}], "wait_s": wait_s}})
+    await _until(lambda: set(d.waits._sync_waiters) - armed, 5, "wait_for never blocked")
+    return next(iter(set(d.waits._sync_waiters) - armed))
+
+
+def test_wait_for_never_queues_for_a_wait_thread(hpc_home, tmp_path):
+    """`wait_s=0` skips the wait pool, and a full pool answers at once instead of queueing."""
+    d, _, app, _, _, _ = _make_app(hpc_home, tmp_path)
+    d.waits.sync_threads = 1
+    op = d.gateway.exec("demo", "bare1", "sleep 30", background=True)["op"]["id"]
+
+    async def timed_wait_for(proc, req_id, wait_s):
+        started = time.monotonic()
+        await _stdio_send(proc, id=req_id, method="tools/call", params={
+            "name": "wait_for",
+            "arguments": {"groups": [{"items": ["op:%d" % op]}], "wait_s": wait_s}})
+        reply = await _stdio_receive(proc)
+        assert reply["id"] == req_id and not reply["result"]["isError"], reply
+        assert "Still running" in reply["result"]["content"][0]["text"]
+        return time.monotonic() - started
+
+    async def exercise(port):
+        async with _stdio_process(port, hpc_home) as holder, \
+                _stdio_process(port, hpc_home) as other:
+            await _stdio_open(holder)
+            await _stdio_open(other)
+            await _blocking_wait_for(holder, d, op)  # takes the only wait thread
+            assert await timed_wait_for(other, 2, 0) < 2
+            assert await timed_wait_for(other, 3, 60) < 2  # full pool: no queueing
+            await _stdio_send(holder, method="notifications/cancelled", params={"requestId": 2})
+            await _until(lambda: d.waits._slots_used == 0, 3, "the wait thread was not freed")
+            assert await timed_wait_for(other, 4, 1) >= 0.9  # a free thread blocks again
+            assert d.waits._slots_used == 0
+
+    try:
+        with _live_mcp_server(app) as port:
+            asyncio.run(exercise(port))
+    finally:
+        d.gateway.stop("demo", op, by="user")
+
+
+def test_daemon_shutdown_releases_blocking_wait_for(hpc_home, tmp_path):
+    """SIGTERM must not wait out an agent's long `wait_for`; the agent gets an answer."""
+    import signal
+
+    from hpcport import stdio_bridge
+
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    setup = Daemon(browser_opener=lambda url: True)
+    setup.settings.create_preset("bare1", {
+        "connect": "local", "scheduler": "none", "projects_root": str(remote),
+    })
+    setup.settings.create_project("demo", local_dir=str(local_dir))
+    setup.attach_cluster("demo", "bare1", root=str(remote / "demo_bare"))
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    stdio_bridge.ensure_daemon(port=port, wait_s=10.0)
+    pid = int(config.daemon_pid_file().read_text(encoding="utf-8").strip())
+
+    async def exercise():
+        async with _stdio_process(port, hpc_home) as proc:
+            await _stdio_open(proc)
+            await _stdio_send(proc, id=2, method="tools/call", params={
+                "name": "remote_exec",
+                "arguments": {"cluster": "bare1", "command": "sleep 5", "background": True}})
+            text = (await _stdio_receive(proc))["result"]["content"][0]["text"]
+            op = re.search(r"op:(\d+)", text).group(1)
+            await _stdio_send(proc, id=3, method="tools/call", params={
+                "name": "wait_for",
+                "arguments": {"groups": [{"items": ["op:" + op]}], "wait_s": 1500}})
+            await asyncio.sleep(1.0)
+            started = time.monotonic()
+            os.kill(pid, signal.SIGTERM)
+            reply = await asyncio.wait_for(proc.stdout.readline(), timeout=10)
+            reply = json.loads(reply)
+            assert reply["id"] == 3, reply
+            assert "Still running" in reply["result"]["content"][0]["text"]
+            assert time.monotonic() - started < 5
+
+    try:
+        asyncio.run(exercise())
+        deadline = time.monotonic() + 10
+        while stdio_bridge._daemon_alive(port):
+            assert time.monotonic() < deadline, "daemon did not exit"
+            time.sleep(0.1)
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def test_stdio_bridge_without_reopen_preserves_id_on_404_and_skips_notifications(hpc_home):
     """A failed initialize leaves nothing to replay: the 404 is relayed with the request id."""
     app, state = _fake_session_daemon()

@@ -173,7 +173,16 @@ def _cmd_daemon(args) -> None:
             threading.Thread(target=_open_when_ready, daemon=True).start()
         uv_cfg = uvicorn.Config(build_app(daemon), host="127.0.0.1", port=port,
                                 log_level="warning")
-        uvicorn.Server(uv_cfg).run(sockets=[sock])
+
+        class _DaemonServer(uvicorn.Server):
+            async def shutdown(self, *args, **kwargs):
+                # uvicorn lets in-flight requests finish before stopping; end
+                # blocking `wait_for` calls first so they cannot hold it up for
+                # up to `WAIT_FOR_MAX_S`. Their waits stay active in the database.
+                daemon.waits.release_sync_waits()
+                await super().shutdown(*args, **kwargs)
+
+        _DaemonServer(uv_cfg).run(sockets=[sock])
     finally:
         sock.close()
         lock_f.close()
