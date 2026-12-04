@@ -85,9 +85,11 @@ def _project_and_session(ctx: Context, daemon=None) -> tuple[str | None, str]:
         if cwd:
             with daemon.lock:
                 project = config.resolve_project_by_cwd(cwd, daemon.projects)
+    # The stdio bridge's client ID outlives the MCP sessions it reopens, so
+    # notices queued while a session was gone are not skipped.
     session_key = (
-        _ctx_header(ctx, "mcp-session-id")
-        or _ctx_header(ctx, "x-hpcport-client")
+        _ctx_header(ctx, "x-hpcport-client")
+        or _ctx_header(ctx, "mcp-session-id")
         or "default"
     )
     return project, session_key

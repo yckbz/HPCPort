@@ -819,9 +819,10 @@ def test_web_ui_static_assets_and_rest_lifecycle(hpc_home, tmp_path):
 
 
 @contextmanager
-def _live_mcp_server(app):
+def _live_mcp_server(app, port=0):
     with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
         port = listener.getsockname()[1]
         cfg = uvicorn.Config(app, log_level="error", timeout_graceful_shutdown=2)
         server = uvicorn.Server(cfg)
@@ -840,11 +841,17 @@ def _live_mcp_server(app):
 
 
 @asynccontextmanager
-async def _stdio_process(port, hpc_home):
+async def _stdio_process(port, hpc_home, reopen_timeout_s=None):
     source_dir = Path(__file__).resolve().parents[1] / "src"
     env = dict(os.environ, PYTHONPATH=str(source_dir), HPCPORT_HOME=str(hpc_home))
+    args = ["mcp", "--project", "demo", "--port", str(port)]
+    if reopen_timeout_s is None:
+        launch = ["-m", "hpcport.cli"]
+    else:
+        launch = ["-c", "import sys; from hpcport import cli, stdio_bridge; "
+                  "stdio_bridge._REOPEN_TIMEOUT_S = %r; cli.main(sys.argv[1:])" % reopen_timeout_s]
     proc = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "hpcport.cli", "mcp", "--project", "demo", "--port", str(port),
+        sys.executable, *launch, *args,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env,
     )
     try:
@@ -1169,55 +1176,377 @@ def test_wait_for_replace_and_tasks_validation_isolation(hpc_home, tmp_path):
         d.gateway.stop("demo", oid, by="user")
 
 
-def test_stdio_bridge_preserves_id_on_404_and_skips_notifications(hpc_home):
+_INIT_PARAMS = {
+    "protocolVersion": "2025-11-25", "capabilities": {},
+    "clientInfo": {"name": "stdio-reopen", "version": "1.0"},
+}
+
+
+async def _stdio_open(proc, req_id=1):
+    await _stdio_send(proc, id=req_id, method="initialize", params=_INIT_PARAMS)
+    reply = await _stdio_receive(proc)
+    assert reply["id"] == req_id and "result" in reply, reply
+    await _stdio_send(proc, method="notifications/initialized")
+
+
+def _short_idle_sessions(monkeypatch, idle_s=1.0):
+    """Make the daemon drop idle MCP sessions after `idle_s`; return the opened-session count."""
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    from hpcport import server as server_mod
+
+    build = server_mod.MCPServer.streamable_http_app
+    admit = StreamableHTTPSessionManager._admit_session
+    opened = []
+
+    def short_idle(self, **kwargs):
+        kwargs["session_idle_timeout"] = idle_s
+        return build(self, **kwargs)
+
+    def counting_admit(self, requestor):
+        transport = admit(self, requestor)
+        if transport is not None:
+            opened.append(transport.mcp_session_id)
+        return transport
+
+    monkeypatch.setattr(server_mod.MCPServer, "streamable_http_app", short_idle)
+    monkeypatch.setattr(StreamableHTTPSessionManager, "_admit_session", counting_admit)
+    return opened
+
+
+def test_stdio_bridge_reopens_idle_expired_session_and_keeps_notices(hpc_home, tmp_path, monkeypatch):
+    opened = _short_idle_sessions(monkeypatch)
+    d, _, app, _, _, _ = _make_app(hpc_home, tmp_path)
+
+    async def exercise(port):
+        async with _stdio_process(port, hpc_home) as proc:
+            await _stdio_open(proc)
+            await _stdio_send(proc, id=2, method="tools/call",
+                              params={"name": "jobs", "arguments": {}})
+            assert "result" in await _stdio_receive(proc)
+
+            await asyncio.sleep(2.5)  # the daemon drops the idle session
+            d.waits.notify("demo", "preset_updated", "cluster:gpu01",
+                           {"cluster": "gpu01", "version": 7})
+            # Concurrent requests on the dropped session share one reopened session.
+            await _stdio_send(proc, id=10, method="tools/list")
+            await _stdio_send(proc, id=11, method="tools/call",
+                              params={"name": "jobs", "arguments": {}})
+            await _stdio_send(proc, id=12, method="ping")
+            replies = {}
+            for _ in range(3):
+                reply = await _stdio_receive(proc)
+                replies[reply["id"]] = reply
+            assert set(replies) == {10, 11, 12}
+            assert all("result" in r for r in replies.values()), replies
+            text = replies[11]["result"]["content"][0]["text"]
+            # The notice raised while no session existed still reaches the agent.
+            assert "[HPCPort notices]" in text and "gpu01" in text
+            await _stdio_close(proc)
+
+    with _live_mcp_server(app) as port:
+        asyncio.run(exercise(port))
+    assert len(opened) == 2
+
+
+def test_stdio_bridge_reopens_session_after_daemon_restart(hpc_home, tmp_path):
+    d, _, app, _, _, _ = _make_app(hpc_home, tmp_path)
+    restarted = build_app(d, start_loop=False)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    async def exercise():
+        first = _live_mcp_server(app, port)
+        await asyncio.to_thread(first.__enter__)
+        try:
+            async with _stdio_process(port, hpc_home) as proc:
+                await _stdio_open(proc)
+                await _stdio_send(proc, id=2, method="tools/list")
+                assert "result" in await _stdio_receive(proc)
+                await asyncio.to_thread(first.__exit__, None, None, None)
+                first = None
+
+                second = _live_mcp_server(restarted, port)
+                await asyncio.to_thread(second.__enter__)
+                try:
+                    await _stdio_send(proc, id=3, method="tools/call",
+                                      params={"name": "jobs", "arguments": {}})
+                    reply = await _stdio_receive(proc)
+                    assert reply["id"] == 3 and "result" in reply, reply
+                    await _stdio_close(proc)
+                finally:
+                    await asyncio.to_thread(second.__exit__, None, None, None)
+        finally:
+            if first is not None:
+                await asyncio.to_thread(first.__exit__, None, None, None)
+
+    asyncio.run(exercise())
+
+
+def _fake_session_daemon():
+    """A daemon stand-in whose sessions the test can drop, plus the requests it saw."""
     from starlette.applications import Starlette
-    from starlette.responses import JSONResponse
+    from starlette.responses import JSONResponse, PlainTextResponse, Response
     from starlette.routing import Route
 
-    received = []
+    state = {"live": set(), "count": 0, "init_fail": False, "init_delay": 0.0,
+             "ready_delay": 0.0, "stale_delay": 0.0, "version": "2025-11-25",
+             "always_404": False, "received": []}
 
     async def health(request):
         return JSONResponse({"ok": True})
 
     async def fake_mcp(request):
         msg = await request.json()
-        received.append((msg["method"], request.headers.get("mcp-session-id")))
-        if msg["method"] == "initialize":
+        sid = request.headers.get("mcp-session-id")
+        state["received"].append((msg.get("method"), msg.get("id"), sid, msg.get("params")))
+        if msg.get("method") == "initialize":
+            if sid is not None:
+                return PlainTextResponse("initialize must not carry a session", status_code=400)
+            if state["init_delay"]:
+                await asyncio.sleep(state["init_delay"])
+            if state["init_fail"]:
+                return PlainTextResponse("daemon busy", status_code=500)
+            state["count"] += 1
+            new = "s%d" % state["count"]
+            state["live"].add(new)
             return JSONResponse(
-                {"jsonrpc": "2.0", "id": msg["id"], "result": {}},
-                headers={"Mcp-Session-Id": "test-session"},
+                {"jsonrpc": "2.0", "id": msg["id"],
+                 "result": {"protocolVersion": state["version"], "capabilities": {},
+                            "serverInfo": {"name": "fake", "version": "1"}}},
+                headers={"Mcp-Session-Id": new},
             )
-        return JSONResponse(
-            {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Session not found"}},
-            status_code=404,
-        )
+        if sid not in state["live"] or (state["always_404"] and "id" in msg):
+            if state["stale_delay"] and "id" in msg:
+                await asyncio.sleep(state["stale_delay"])
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": None,
+                 "error": {"code": -32600, "message": "Session not found"}},
+                status_code=404,
+            )
+        if "id" not in msg:
+            if msg.get("method") == "notifications/initialized" and state["ready_delay"]:
+                await asyncio.sleep(state["ready_delay"])
+            return Response(status_code=202)
+        return JSONResponse({"jsonrpc": "2.0", "id": msg["id"],
+                             "result": {"session": sid, "params": msg.get("params")}})
 
-    fake_app = Starlette(routes=[
+    app = Starlette(routes=[
         Route("/api/health", health),
         Route("/p/demo/mcp", fake_mcp, methods=["POST"]),
     ])
+    return app, state
+
+
+def test_stdio_bridge_reopen_edge_cases(hpc_home):
+    app, state = _fake_session_daemon()
+    received = state["received"]
+
+    def since(mark):
+        return [(m, i, s) for m, i, s, _ in received[mark:]]
 
     async def exercise(port):
         async with _stdio_process(port, hpc_home) as proc:
-            await _stdio_send(proc, id=41, method="initialize")
-            await _stdio_send(proc, id=42, method="tools/list")
-            assert (await _stdio_receive(proc))["id"] == 41
-            reply = await _stdio_receive(proc)
-            assert reply["id"] == 42
-            assert reply["error"]["message"] == "Session not found"
+            await _stdio_open(proc)
+            await _stdio_send(proc, id=2, method="tools/list")
+            assert (await _stdio_receive(proc))["result"]["session"] == "s1"
 
-            await _stdio_send(proc, method="notifications/initialized")
-            await _stdio_send(proc, id=43, method="tools/list")
-            assert (await _stdio_receive(proc))["id"] == 43
+            # 1. A dropped session is reopened with the client's own initialize and
+            #    the request is resent unchanged; the client sees only its reply.
+            state["live"].clear()
+            mark = len(received)
+            params = {"name": "jobs", "arguments": {"x": 1}}
+            await _stdio_send(proc, id=3, method="tools/call", params=params)
+            reply = await _stdio_receive(proc)
+            assert reply == {"jsonrpc": "2.0", "id": 3,
+                             "result": {"session": "s2", "params": params}}
+            assert since(mark) == [
+                ("tools/call", 3, "s1"),
+                ("initialize", "hpcport-bridge-reopen-1", None),
+                ("notifications/initialized", None, "s2"),
+                ("tools/call", 3, "s2"),
+            ]
+            assert received[mark + 1][3] == _INIT_PARAMS
+
+            # 2. If no session can be opened, the client gets the daemon's error and
+            #    the bridge keeps the stale ID, so it never falls back to sending
+            #    requests without a session ("Missing session ID").
+            state["live"].clear()
+            state["init_fail"] = True
+            mark = len(received)
+            for req_id in (4, 5):
+                await _stdio_send(proc, id=req_id, method="tools/list")
+                reply = await _stdio_receive(proc)
+                assert reply["id"] == req_id
+                assert reply["error"]["message"] == "Session not found"
+            assert since(mark) == [
+                ("tools/list", 4, "s2"), ("initialize", "hpcport-bridge-reopen-2", None),
+                ("tools/list", 5, "s2"), ("initialize", "hpcport-bridge-reopen-3", None),
+            ]
+            # ...and recovers once the daemon accepts sessions again.
+            state["init_fail"] = False
+            await _stdio_send(proc, id=6, method="tools/list")
+            assert (await _stdio_receive(proc))["result"]["session"] == "s3"
+
+            # 3. A session on a protocol version the client did not agree to is not used.
+            state["live"].clear()
+            state["version"] = "2099-01-01"
+            mark = len(received)
+            await _stdio_send(proc, id=7, method="tools/list")
+            reply = await _stdio_receive(proc)
+            assert reply["id"] == 7 and reply["error"]["message"] == "Session not found"
+            assert since(mark) == [
+                ("tools/list", 7, "s3"), ("initialize", "hpcport-bridge-reopen-5", None),
+            ]
+            state["version"] = "2025-11-25"
+
+            # 4. A notification on a dropped session is dropped without reopening,
+            #    and the next request still recovers.
+            mark = len(received)
+            await _stdio_send(proc, method="notifications/roots/list_changed")
+            await _stdio_send(proc, id=8, method="tools/list")
+            assert (await _stdio_receive(proc))["result"]["session"] == "s5"
+            assert since(mark) == [
+                ("notifications/roots/list_changed", None, "s3"),
+                ("tools/list", 8, "s3"),
+                ("initialize", "hpcport-bridge-reopen-6", None),
+                ("notifications/initialized", None, "s5"),
+                ("tools/list", 8, "s5"),
+            ]
+
+            # 5. A request is resent at most once.
+            state["always_404"] = True
+            mark = len(received)
+            await _stdio_send(proc, id=9, method="tools/list")
+            reply = await _stdio_receive(proc)
+            assert reply["id"] == 9 and reply["error"]["message"] == "Session not found"
+            assert [m for m, _, _ in since(mark)] == [
+                "tools/list", "initialize", "notifications/initialized", "tools/list",
+            ]
+            state["always_404"] = False
+
+            # 6. A client that re-initializes by itself gets a fresh session: its
+            #    initialize never carries the stale ID, and the bridge adopts it.
+            state["live"].clear()
+            mark = len(received)
+            await _stdio_open(proc, req_id=10)
+            await _stdio_send(proc, id=11, method="tools/list")
+            assert (await _stdio_receive(proc))["result"]["session"] == "s7"
+            assert since(mark) == [
+                ("initialize", 10, None),
+                ("notifications/initialized", None, "s7"),
+                ("tools/list", 11, "s7"),
+            ]
+
+            # 7. Requests queued behind a failed reopen fail with it rather than
+            #    each trying again in turn.
+            state["live"].clear()
+            state["init_fail"] = True
+            state["init_delay"] = 0.5
+            mark = len(received)
+            for req_id in (12, 13, 14):
+                await _stdio_send(proc, id=req_id, method="tools/list")
+            replies = [await _stdio_receive(proc) for _ in range(3)]
+            assert sorted(r["id"] for r in replies) == [12, 13, 14]
+            assert all(r["error"]["message"] == "Session not found" for r in replies)
+            assert [m for m, _, _ in since(mark)].count("initialize") == 1
+            state["init_fail"] = False
+            state["init_delay"] = 0.0
+
+            # 8. The client's reply to a daemon request is never resent on a new session.
+            mark = len(received)
+            await _stdio_send(proc, id="srv-1", result={})
+            assert (await _stdio_receive(proc))["id"] == "srv-1"
+            assert since(mark) == [(None, "srv-1", "s7")]
+            await _stdio_send(proc, id=15, method="tools/list")
+            assert (await _stdio_receive(proc))["result"]["session"] == "s8"
             await _stdio_close(proc)
 
-    with _live_mcp_server(fake_app) as port:
+    with _live_mcp_server(app) as port:
         asyncio.run(exercise(port))
-    assert received == [
-        ("initialize", None),
-        ("tools/list", "test-session"),
-        ("notifications/initialized", None),
-        ("tools/list", None),
+
+
+def test_stdio_bridge_reopen_honours_cancel_and_deadline(hpc_home):
+    app, state = _fake_session_daemon()
+    received = state["received"]
+
+    def resent(req_id):
+        return [s for m, i, s, _ in received if i == req_id]
+
+    async def exercise(port):
+        async with _stdio_process(port, hpc_home, reopen_timeout_s=1.0) as proc:
+            await _stdio_open(proc)
+
+            # 1. Cancelled while the session is being reopened: never resent, no reply.
+            state["live"].clear()
+            state["init_delay"] = 0.5
+            await _stdio_send(proc, id=2, method="tools/call",
+                              params={"name": "submit", "arguments": {}})
+            await asyncio.sleep(0.2)
+            await _stdio_send(proc, method="notifications/cancelled",
+                              params={"requestId": 2, "reason": "user interrupt"})
+            await asyncio.sleep(0.6)
+            state["init_delay"] = 0.0
+            await _stdio_send(proc, id=3, method="tools/list")
+            assert (await _stdio_receive(proc))["id"] == 3
+            assert resent(2) == ["s1"]
+
+            # 2. Cancelled while the request is still in flight on the dropped
+            #    session, before its 404 arrives: likewise never resent.
+            state["live"].clear()
+            state["stale_delay"] = 0.4
+            await _stdio_send(proc, id=4, method="tools/call",
+                              params={"name": "submit", "arguments": {}})
+            await asyncio.sleep(0.1)
+            await _stdio_send(proc, method="notifications/cancelled", params={"requestId": 4})
+            await asyncio.sleep(0.6)
+            state["stale_delay"] = 0.0
+            await _stdio_send(proc, id=5, method="tools/list")
+            assert (await _stdio_receive(proc))["id"] == 5
+            assert resent(4) == ["s2"]
+
+            # 3. One deadline bounds the whole reopen: each step alone is shorter
+            #    than it, together they are longer, so the reopen fails in time.
+            state["live"].clear()
+            state["init_delay"] = 0.7
+            state["ready_delay"] = 0.7
+            started = time.monotonic()
+            await _stdio_send(proc, id=6, method="tools/list")
+            reply = await _stdio_receive(proc)
+            assert reply["id"] == 6 and reply["error"]["message"] == "Session not found"
+            assert time.monotonic() - started < 1.35
+            state["init_delay"] = state["ready_delay"] = 0.0
+            await _stdio_send(proc, id=7, method="tools/list")
+            assert (await _stdio_receive(proc))["id"] == 7
+            await _stdio_close(proc)
+
+    with _live_mcp_server(app) as port:
+        asyncio.run(exercise(port))
+
+
+def test_stdio_bridge_without_reopen_preserves_id_on_404_and_skips_notifications(hpc_home):
+    """A failed initialize leaves nothing to replay: the 404 is relayed with the request id."""
+    app, state = _fake_session_daemon()
+    state["init_fail"] = True
+
+    async def exercise(port):
+        async with _stdio_process(port, hpc_home) as proc:
+            await _stdio_send(proc, id=41, method="initialize", params=_INIT_PARAMS)
+            reply = await _stdio_receive(proc)
+            assert reply["id"] == 41 and "daemon busy" in reply["error"]["message"]
+            await _stdio_send(proc, method="notifications/initialized")
+            await _stdio_send(proc, id=42, method="tools/list")
+            reply = await _stdio_receive(proc)
+            assert reply["id"] == 42 and reply["error"]["message"] == "Session not found"
+            await _stdio_close(proc)
+
+    with _live_mcp_server(app) as port:
+        asyncio.run(exercise(port))
+    assert [(m, i, s) for m, i, s, _ in state["received"]] == [
+        ("initialize", 41, None),
+        ("notifications/initialized", None, None),
+        ("tools/list", 42, None),
     ]
 
 

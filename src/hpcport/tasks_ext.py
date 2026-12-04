@@ -140,9 +140,11 @@ class TasksExtension(Extension):
         if params.name != "wait_for" or not client_supports_tasks(ctx):
             return await call_next(ctx)
 
+        # The stdio bridge's client ID outlives the MCP sessions it reopens, so
+        # notices queued while a session was gone are not skipped.
         session_key = (
-            _header(ctx, "mcp-session-id")
-            or _header(ctx, "x-hpcport-client")
+            _header(ctx, "x-hpcport-client")
+            or _header(ctx, "mcp-session-id")
             or "default"
         )
         args = dict(params.arguments or {})
