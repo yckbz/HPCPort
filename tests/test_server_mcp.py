@@ -1796,6 +1796,71 @@ def test_dropped_connection_ends_blocking_wait_for(hpc_home, tmp_path, how):
         asyncio.run(exercise(port))
 
 
+def test_dropped_call_leaves_unread_notices_for_the_session(hpc_home, tmp_path):
+    """A reply that reaches nobody does not consume the session's unread notices."""
+    d, _, app, _, _, _ = _make_app(hpc_home, tmp_path)
+    d.gateway.poll_s = 0.01
+    long_op = d.gateway.exec("demo", "bare1", "sleep 30", background=True)["op"]["id"]
+
+    async def exercise(port):
+        url = "http://127.0.0.1:%d/p/demo/mcp" % port
+        headers = {"Accept": "application/json, text/event-stream",
+                   "Content-Type": "application/json"}
+
+        async def call(client, req_id, name, arguments):
+            resp = await client.post(url, headers=headers, json={
+                "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}})
+            return resp.json()["result"]["content"][0]["text"]
+
+        async with httpx.AsyncClient(trust_env=False, timeout=10) as client:
+            resp = await client.post(url, headers=headers, json={
+                "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                    "protocolVersion": "2025-11-25", "capabilities": {},
+                    "clientInfo": {"name": "direct", "version": "1"}}})
+            sid = headers["Mcp-Session-Id"] = resp.headers["mcp-session-id"]
+            await client.post(url, headers=headers,
+                              json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+            await call(client, 2, "jobs", {})  # the session's notice cursor starts here
+
+            # An unread notice: a short background command ends.
+            short_op = d.gateway.exec("demo", "bare1", "sleep 0.5", background=True)["op"]["id"]
+
+            def ended():
+                d.gateway.poll()
+                return d.db.one("SELECT id FROM notices WHERE subject = ?",
+                                ("op:%d" % short_op,))
+            await _until(lambda: ended() is not None, 10, "the short command never ended")
+            notice_id = ended()["id"]
+
+            # A blocking wait_for whose client drops its connection.
+            async with httpx.AsyncClient(trust_env=False, timeout=None) as doomed:
+                dropped = asyncio.ensure_future(doomed.post(url, headers=headers, json={
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                        "name": "wait_for", "arguments": {
+                            "groups": [{"items": ["op:%d" % long_op]}], "wait_s": 1500}}}))
+                await _until(lambda: d.waits._sync_waiters, 5, "wait_for never blocked")
+                dropped.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await dropped
+            audited = "SELECT COUNT(*) AS n FROM audit WHERE tool = 'wait_for'"
+            await _until(lambda: d.db.one(audited)["n"] == 1, 5,
+                         "the dropped wait_for never finished")
+            await asyncio.sleep(0.5)  # past where its reply would take the notices
+            cursor = d.db.one("SELECT last_notice_id FROM session_cursors "
+                              "WHERE session_key = ? AND project = 'demo'", (sid,))
+            assert cursor["last_notice_id"] < notice_id
+
+            text = await call(client, 4, "jobs", {})
+            assert "[HPCPort notices]" in text and ("`op:%d`" % short_op) in text, text
+
+    try:
+        with _live_mcp_server(app) as port:
+            asyncio.run(exercise(port))
+    finally:
+        d.gateway.stop("demo", long_op, by="user")
+
+
 def test_wait_for_never_queues_for_a_wait_thread(hpc_home, tmp_path):
     """`wait_s=0` skips the wait pool, and a full pool answers at once instead of queueing."""
     d, _, app, _, _, _ = _make_app(hpc_home, tmp_path)

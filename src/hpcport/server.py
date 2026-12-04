@@ -206,7 +206,9 @@ def build_mcp(daemon) -> MCPServer:
             text, is_err, res_tag = messages.error(e), True, "error: " + getattr(e, "code", str(e))
         with daemon.lock:
             audit(proj, skey, tool, args, res_tag)
-        if not is_err and needs_project:
+        # A reply to a client that has gone reaches nobody: leave its notices
+        # unread for the session's next call rather than consume them here.
+        if not is_err and needs_project and not await _client_gone(ctx):
             text = wrap_notices(proj, skey, text)
         return CallToolResult(content=[TextContent(type="text", text=text)], is_error=is_err)
 
