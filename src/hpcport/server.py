@@ -322,10 +322,10 @@ def build_mcp(daemon) -> MCPServer:
         groups: Annotated[list[WaitGroup] | None, arg(P.ARG_GROUPS)] = None,
         fail_frac: Annotated[float | None, arg(P.ARG_FAIL_FRAC)] = None,
         timeout_h: Annotated[float | None, arg(P.ARG_TIMEOUT_H)] = None,
-        wait_s: Annotated[float | None, arg(P.ARG_WAIT_S)] = None,
+        wait_s: Annotated[float | None, arg(P.ARG_WAIT_FOR_WAIT_S)] = None,
         note: Annotated[str, arg(P.ARG_NOTE)] = "",
     ) -> CallToolResult:
-        """Non-Tasks fallback: register wait, short-wait up to 180s with progress heartbeats,
+        """Non-Tasks fallback: register wait, block up to `wait_s` with progress heartbeats,
         then leave background monitoring + notices active.
 
         A blocking call runs on a reserved thread of the waits' own pool; a call
@@ -359,7 +359,7 @@ def build_mcp(daemon) -> MCPServer:
                                           replace_existing=True)
                 daemon.waits.arm_sync_wait(w["id"])
                 eff_wait = (daemon.projects[p].wake.default_wait_s if wait_s is None
-                            else max(0.0, min(float(wait_s), 180.0)))
+                            else max(0.0, min(float(wait_s), config.WAIT_FOR_MAX_S)))
                 if slot is None:
                     eff_wait = 0.0
             started = time.monotonic()

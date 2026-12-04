@@ -90,3 +90,11 @@ def test_project_parsing_and_cwd_resolution(hpc_home, tmp_path):
     assert config.resolve_project_by_cwd(deep, projs) == "inner"
     assert config.resolve_project_by_cwd(ws_outer, projs) == "outer"
     assert config.resolve_project_by_cwd(tmp_path, projs) is None
+
+
+def test_wake_default_wait_allows_up_to_wait_for_max():
+    ok = config.parse_project("p", {"wake": {"default_wait_s": 1500}}, "p.yaml")
+    assert ok.wake.default_wait_s == config.WAIT_FOR_MAX_S == 1500.0
+    for bad in (1501, -1):
+        with pytest.raises(config.ConfigError, match="between 0 and 1500"):
+            config.parse_project("p", {"wake": {"default_wait_s": bad}}, "p.yaml")

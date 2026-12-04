@@ -2268,7 +2268,7 @@ function renderSettings() {
       const proj = form.dataset.policyForm;
       const fd = new FormData(form);
       const subWait = parseStrictNumber(fd.get("submit_wait_s"), { min: 0, max: 180 });
-      const wakeWait = parseStrictNumber(fd.get("wake_wait_s"), { min: 0, max: 180 });
+      const wakeWait = parseStrictNumber(fd.get("wake_wait_s"), { min: 0, max: 1500 });
       const failFrac = parseStrictNumber(fd.get("wake_fail_frac"), { min: 0, max: 1 });
       const timeoutH = parseStrictNumber(fd.get("wake_timeout_h"), { min: 0.0001 });
       const transferGb = parseStrictNumber(fd.get("gw_transfer_gb"), { min: 0 });
@@ -2416,7 +2416,7 @@ function renderProjectCard(p) {
             <input type="number" step="1" min="0" max="180" required name="submit_wait_s" value="${esc(d.submit?.wait_s ?? 180)}" />
           </label>
           <label class="field-label">${esc(i18n.t("policyWakeWait"))}
-            <input type="number" step="1" min="0" max="180" required name="wake_wait_s" value="${esc(d.wake?.default_wait_s ?? 180)}" />
+            <input type="number" step="1" min="0" max="1500" required name="wake_wait_s" value="${esc(d.wake?.default_wait_s ?? 180)}" />
           </label>
           <label class="field-label">${esc(i18n.t("policyFailFrac"))}
             <input type="number" step="0.05" min="0" max="1" required name="wake_fail_frac" value="${esc(d.wake?.fail_frac ?? 0.1)}" />

@@ -46,6 +46,12 @@ PROJECT_SAFETY = ("local_dir", "clusters", "submit", "gateway")
 
 GLOBAL_KEYS = ("port", "auto_open_dashboard", "web_only_approval", "language")
 
+# Longest a non-Tasks `wait_for` call may block (`wait_s`, `wake.default_wait_s`).
+# Kept under Claude Code's 30-minute idle window for stdio MCP servers, which
+# only progress notifications reset; JSON responses (`json_response=True`)
+# cannot carry those to the client.
+WAIT_FOR_MAX_S = 1500.0
+
 SUBMIT_LIMITS = (
     "core_hours", "gpu_hours", "total_jobs", "total_core_hours", "total_gpu_hours",
 )
@@ -493,8 +499,9 @@ def _parse_project(name: str, d: dict, path: str,
         raise ConfigError("%s: wake.fail_frac must be between 0 and 1" % path)
     if not timeout_h > 0:
         raise ConfigError("%s: wake.timeout_h must be positive" % path)
-    if not 0.0 <= default_wait_s <= 180.0:
-        raise ConfigError("%s: wake.default_wait_s must be between 0 and 180" % path)
+    if not 0.0 <= default_wait_s <= WAIT_FOR_MAX_S:
+        raise ConfigError("%s: wake.default_wait_s must be between 0 and %d"
+                          % (path, WAIT_FOR_MAX_S))
     wake = WakePolicy(fail_frac=fail_frac, timeout_h=timeout_h, default_wait_s=default_wait_s)
 
     sub_d = d.get("submit") or {}

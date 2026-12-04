@@ -9,9 +9,10 @@ gateway operations ("op:12") with priority groups:
 Also triggers on batch failure rate > fail_frac (once per batch) and timeout_h.
 
 For MCP clients supporting `io.modelcontextprotocol/tasks`, each wait backs a
-durable row in `mcp_tasks`. For other clients, wait_sync() short-waits up to
-180s (with progress heartbeats) on its own thread pool and falls back to
-background monitoring plus automatic notice delivery on subsequent tool calls.
+durable row in `mcp_tasks`. For other clients, wait_sync() blocks up to
+`config.WAIT_FOR_MAX_S` (with progress heartbeats) on its own thread pool and
+falls back to background monitoring plus automatic notice delivery on
+subsequent tool calls.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ import secrets
 import threading
 import time
 from concurrent.futures import Executor, ThreadPoolExecutor
+
+from .config import WAIT_FOR_MAX_S
 
 PRIORITIES = (0, 1, 2)
 TICK_S = 15.0
@@ -456,7 +459,7 @@ class WaitService:
 
     def wait_sync(self, wait_id: int, wait_s: float, on_tick=None,
                   stop: threading.Event | None = None) -> dict | None:
-        """Wait outside state lock up to min(wait_s, 180)s for wait_id to fire.
+        """Wait outside state lock up to min(wait_s, WAIT_FOR_MAX_S)s for wait_id to fire.
 
         Returns early once `stop` is set (the caller gave up; set it, then call
         `wake_sync_waiters()`), with the result if the wait fired meanwhile: a
@@ -467,7 +470,7 @@ class WaitService:
         (evaluate() acquires `self.lock` -> `self._cond`), and NEVER invoke
         external `on_tick` callbacks while holding any lock.
         """
-        limit = max(0.0, min(float(wait_s), 180.0))
+        limit = max(0.0, min(float(wait_s), WAIT_FOR_MAX_S))
         t0 = time.monotonic()
         deadline = t0 + limit
         with self._cond:

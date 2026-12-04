@@ -91,6 +91,7 @@ ARG_DESC = "Short one-line description (<= 60 chars) shown on the dashboard and 
 ARG_BATCH = "Optional batch label (alphanumeric, '.', '_', '-'). Omit to auto-assign `b001`, `b002`, etc."
 ARG_TAG = "Optional short free-form tag (e.g. `train`, `eval`, `sim`, `sweep`)."
 ARG_WAIT_S = "Maximum seconds to wait synchronously (0 to 180; default from project config)."
+ARG_WAIT_FOR_WAIT_S = "Maximum seconds to block (0 to 1500; default from project config, normally 180)."
 
 TOOL_JOBS = """\
 Inspect registered Slurm batches, individual jobs, unregistered jobs, and background operations (`ops`) for this project.
@@ -113,7 +114,9 @@ Wait for Slurm batches (`b001`, ...) and/or background gateway operations (`op:1
 
 - Items are grouped by priority: `2` triggers when any item in the group ends; `1` (default) triggers when every item in the group ends; `0` never triggers alone (piggybacks results onto the next trigger).
 - Also triggers if a batch's failure rate exceeds `fail_frac` (once per batch) or `timeout_h` elapses.
-- On clients supporting MCP Tasks (`io.modelcontextprotocol/tasks`), returns a durable async task automatically polled by the client host. On other clients, waits synchronously up to `wait_s` (default 180s) and continues monitoring in the background with automatic `notices` delivery."""
+- On clients supporting MCP Tasks (`io.modelcontextprotocol/tasks`), returns a durable async task automatically polled by the client host. On other clients, blocks up to `wait_s` and then keeps monitoring in the background, delivering the result as a notice on a later tool call.
+- Block only when your next step needs the result; if other useful work remains, continue with it instead.
+- When you must block, make one call with a `wait_s` covering the expected remaining time rather than polling with repeated short calls."""
 
 ARG_GROUPS = "Priority groups to watch. Omit to watch all unfinished batches and running ops in one priority-1 group."
 ARG_GROUP_ITEMS = "Batch labels (e.g. `b001`) and/or background operation refs (e.g. `op:12`)."
@@ -193,7 +196,9 @@ SUBMIT_APPROVED_INLINE = "User approved submission (#{approval}); submitted batc
 WAIT_STILL_RUNNING = (
     "Still running after {waited:.0f}s (wait #{wait_id}). Current status: {progress}. "
     "Monitoring continues in the background; check progress anytime with `jobs`, and state "
-    "changes will also be delivered automatically as notices on your next tool call."
+    "changes will also be delivered automatically as notices on your next tool call. "
+    "Continue with other work if you can; if you are blocked on this result, call `wait_for` "
+    "again with a longer `wait_s` rather than polling."
 )
 
 WAIT_FIRED_DONE = "Wait #{wait_id} completed: {finished}."
