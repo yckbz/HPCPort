@@ -68,9 +68,33 @@ class WaitGroup(BaseModel):
     priority: Annotated[int, arg(P.ARG_GROUP_PRIORITY)] = 1
 
 
-def _ctx_header(ctx: Context, name: str) -> str | None:
+# How often a blocking `wait_for` checks whether its client is still connected.
+_DISCONNECT_POLL_S = 1.0
+
+
+def _ctx_request(ctx: Context):
+    """The HTTP request behind a tool call, or None outside one."""
     rc = getattr(ctx, "request_context", None)
-    req = getattr(rc, "request", None) if rc is not None else None
+    return getattr(rc, "request", None) if rc is not None else None
+
+
+async def _client_gone(ctx: Context) -> bool:
+    """Whether the client of this tool call has dropped its connection.
+
+    False when that cannot be told (no HTTP request behind the call, or the
+    check fails), so a caller then behaves as if the client were still there.
+    """
+    is_disconnected = getattr(_ctx_request(ctx), "is_disconnected", None)
+    if not callable(is_disconnected):
+        return False
+    try:
+        return bool(await is_disconnected())
+    except Exception:
+        return False
+
+
+def _ctx_header(ctx: Context, name: str) -> str | None:
+    req = _ctx_request(ctx)
     headers = getattr(req, "headers", None) if req is not None else None
     if headers is None:
         return None
@@ -331,8 +355,9 @@ def build_mcp(daemon) -> MCPServer:
         A blocking call runs on a reserved thread of the waits' own pool; a call
         that does not block, or finds every thread taken, runs on the default
         pool and returns without blocking rather than queueing. If the call is
-        abandoned (client cancel), the blocking ends at once, and a result that
-        fired but can no longer be returned is delivered as a notice.
+        abandoned (client cancel, or its connection dropped), the blocking ends
+        at once, and a result that fired but can no longer be returned is
+        delivered as a notice.
         """
         plain = None if groups is None else [g.model_dump() for g in groups]
         args = dict(groups=plain, fail_frac=fail_frac, timeout_h=timeout_h,
@@ -380,23 +405,48 @@ def build_mcp(daemon) -> MCPServer:
                 prog = daemon.waits.progress_message(row) if row else "running"
             return messages.wait_still_running(w["id"], time.monotonic() - started, prog)
 
+        def abandon() -> None:
+            # Runs on the event loop; may run twice (disconnect, then cancel).
+            with handoff:
+                stop.set()
+                lost = list(taken)
+                taken.clear()
+            daemon.waits.wake_sync_waiters()
+            for body in lost:
+                # Taken just before the call was abandoned: nobody will read it.
+                asyncio.get_running_loop().run_in_executor(
+                    None, daemon.waits.notify_fired, body)
+
+        # The MCP SDK neither cancels a tool call nor tells it when the client's
+        # connection drops, which a client without a bridge to send a cancel
+        # (direct HTTP, or a killed bridge) leaves behind. Poll for it.
+        async def watch_connection() -> None:
+            # If the connection state cannot be read this never fires, and the
+            # call blocks for its full `wait_s` as before.
+            while not await _client_gone(ctx):
+                await asyncio.sleep(_DISCONNECT_POLL_S)
+            abandon()
+
+        watcher = (asyncio.ensure_future(watch_connection())
+                   if slot is not None and _ctx_request(ctx) is not None else None)
         finished = False
         try:
             result = await run_tool(ctx, "wait_for", args, fn, executor=slot)
+            if watcher is not None:
+                watcher.cancel()
+                if taken and await _client_gone(ctx):
+                    # A result can be taken for the reply just as the client
+                    # drops, between two polls: look once more before replying.
+                    abandon()
             finished = True
             return result
         finally:
+            if watcher is not None:
+                watcher.cancel()
             if slot is not None:
                 slot.release_unused()
             if not finished:
-                with handoff:
-                    stop.set()
-                    lost = list(taken)
-                daemon.waits.wake_sync_waiters()
-                for body in lost:
-                    # Taken just before the call was abandoned: nobody will read it.
-                    asyncio.get_running_loop().run_in_executor(
-                        None, daemon.waits.notify_fired, body)
+                abandon()
 
     # ---------------------------------------------------------------- info, preset & dashboard
     @tool("info", P.TOOL_INFO)

@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from threading import Event, Thread
 
+import httpx
 import pytest
 import uvicorn
 from starlette.testclient import TestClient
@@ -1611,7 +1612,8 @@ def test_wait_for_cancel_ends_blocking_and_result_arrives_as_notice(hpc_home, tm
         asyncio.run(exercise(port))
 
 
-@pytest.mark.parametrize("race", ["fires_while_abandoning", "fires_just_before_abandoning"])
+@pytest.mark.parametrize("race", ["fires_while_abandoning", "fires_just_before_abandoning",
+                                  "fires_just_before_disconnecting"])
 def test_wait_for_result_racing_an_abandon_becomes_a_notice(hpc_home, tmp_path, monkeypatch, race):
     """A result that fires as the agent abandons `wait_for` is delivered as a notice, never lost."""
     from hpcport import messages as messages_mod
@@ -1649,8 +1651,19 @@ def test_wait_for_result_racing_an_abandon_becomes_a_notice(hpc_home, tmp_path, 
             await _stdio_send(proc, id=2, method="tools/call", params={
                 "name": "wait_for",
                 "arguments": {"groups": [{"items": ["op:%d" % op]}], "wait_s": 1500}})
-            key = "taken" if race == "fires_just_before_abandoning" else "wid"
+            key = "wid" if race == "fires_while_abandoning" else "taken"
             await _until(lambda: key in seen, 5, "wait_for never reached the race")
+            if race == "fires_just_before_disconnecting":
+                # The client vanishes after the result was taken for its reply.
+                proc.kill()
+                await proc.wait()
+                await _until(lambda: d.db.one(
+                    "SELECT COUNT(*) AS n FROM notices WHERE subject = ?",
+                    ("wait:%d" % seen["wid"],))["n"] == 1, 4, "the result was lost")
+                await asyncio.sleep(1.0)  # the reply to nobody adds no second notice
+                assert d.db.one("SELECT COUNT(*) AS n FROM notices WHERE subject = ?",
+                                ("wait:%d" % seen["wid"],))["n"] == 1
+                return
             await _stdio_send(proc, method="notifications/cancelled", params={"requestId": 2})
             await asyncio.sleep(1.5)
             await _stdio_send(proc, id=3, method="tools/call",
@@ -1712,6 +1725,75 @@ def test_bridge_exit_cancels_blocking_wait_for(hpc_home, tmp_path, how):
             asyncio.run(exercise(port))
     finally:
         d.gateway.stop("demo", op, by="user")
+
+
+@pytest.mark.parametrize("how", ["http_client_gone", "bridge_killed"])
+def test_dropped_connection_ends_blocking_wait_for(hpc_home, tmp_path, how):
+    """With nobody left to send a cancel, the daemon notices the dropped connection itself."""
+    d, _, app, _, _, _ = _make_app(hpc_home, tmp_path)
+    d.gateway.poll_s = 0.01
+    op = d.gateway.exec("demo", "bare1", "sleep 1.5", background=True)["op"]["id"]
+
+    def fire():
+        d.gateway.poll()
+        with d.lock:
+            d.waits.evaluate()
+        return d.db.one("SELECT state FROM waits WHERE id = ?", (wid,))["state"]
+
+    async def released(started):
+        await _until(lambda: wid not in d.waits._sync_waiters, 4,
+                     "the daemon kept blocking for a connection that is gone")
+        await _until(lambda: d.waits._slots_used == 0, 2, "the wait thread was not freed")
+        assert time.monotonic() - started < 4
+        assert d.db.one("SELECT state FROM waits WHERE id = ?", (wid,))["state"] == "active"
+
+    async def exercise(port):
+        nonlocal wid
+        if how == "bridge_killed":
+            async with _stdio_process(port, hpc_home) as proc:
+                await _stdio_open(proc)
+                wid = await _blocking_wait_for(proc, d, op)
+                proc.kill()  # no chance to cancel anything
+                await proc.wait()
+                await released(time.monotonic())
+            return
+        url = "http://127.0.0.1:%d/p/demo/mcp" % port
+        headers = {"Accept": "application/json, text/event-stream",
+                   "Content-Type": "application/json"}
+        async with httpx.AsyncClient(trust_env=False, timeout=10) as client:
+            resp = await client.post(url, headers=headers, json={
+                "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                    "protocolVersion": "2025-11-25", "capabilities": {},
+                    "clientInfo": {"name": "direct", "version": "1"}}})
+            headers["Mcp-Session-Id"] = resp.headers["mcp-session-id"]
+            await client.post(url, headers=headers,
+                              json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+            async with httpx.AsyncClient(trust_env=False, timeout=None) as doomed:
+                call = asyncio.ensure_future(doomed.post(url, headers=headers, json={
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                        "name": "wait_for", "arguments": {
+                            "groups": [{"items": ["op:%d" % op]}], "wait_s": 1500}}}))
+                await _until(lambda: d.waits._sync_waiters, 5, "wait_for never blocked")
+                wid = next(iter(d.waits._sync_waiters))
+                call.cancel()  # the client drops its connection without a cancel
+                with pytest.raises(asyncio.CancelledError):
+                    await call
+            await released(time.monotonic())
+
+            # The result still reaches the session, as a notice on its next call.
+            deadline = time.monotonic() + 10
+            while await asyncio.to_thread(fire) != "fired":
+                assert time.monotonic() < deadline, "wait never fired"
+                await asyncio.sleep(0.1)
+            resp = await client.post(url, headers=headers, json={
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "jobs", "arguments": {}}})
+            text = resp.json()["result"]["content"][0]["text"]
+            assert "[HPCPort notices]" in text and ("#%d" % wid) in text, text
+
+    wid = None
+    with _live_mcp_server(app) as port:
+        asyncio.run(exercise(port))
 
 
 def test_wait_for_never_queues_for_a_wait_thread(hpc_home, tmp_path):
