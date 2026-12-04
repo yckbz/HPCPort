@@ -786,8 +786,10 @@ def test_db_migration_preserves_legacy_job_state(tmp_path):
         b_open = db.one("SELECT done_notified FROM batches WHERE batch = 'b_open'")
         assert b_done["done_notified"] == 1
         assert b_open["done_notified"] == 0
-        j = db.one("SELECT dispatch_token, dispatch_attempted FROM jobs WHERE batch = 'b_open'")
+        j = db.one("SELECT dispatch_token, dispatch_attempted, real_workdir FROM jobs "
+                   "WHERE batch = 'b_open'")
         assert j["dispatch_token"] is None and j["dispatch_attempted"] == 0
+        assert j["real_workdir"] is None
     finally:
         db.close()
 

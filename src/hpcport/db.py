@@ -11,7 +11,7 @@ import threading
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 PROJECT_RETIREMENTS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS retired_projects (
@@ -81,7 +81,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   cancel_at REAL,
   cancel_note TEXT,
   dispatch_token TEXT,
-  dispatch_attempted INTEGER NOT NULL DEFAULT 0
+  dispatch_attempted INTEGER NOT NULL DEFAULT 0,
+  real_workdir TEXT                   -- workdir as resolved on the server at submission
 );
 CREATE INDEX IF NOT EXISTS jobs_proj_batch ON jobs(project, batch);
 CREATE INDEX IF NOT EXISTS jobs_cluster_state ON jobs(cluster, state);
@@ -258,6 +259,7 @@ MIGRATIONS: dict[int, list] = {
     ],
     2: [PROJECT_RETIREMENTS_SCHEMA],
     3: [sql for sql in STANDING_EVENTS_SCHEMA.split(";") if sql.strip()],
+    4: [add_column("jobs", "real_workdir TEXT")],
 }
 
 

@@ -438,6 +438,28 @@ def test_read_only_dir_under_shared_tmp_needs_approval_to_delete(hpc_home, tmp_p
     assert (share / "data.txt").exists()
 
 
+def test_duplicate_detection_survives_removing_the_recorded_alias(hpc_home, tmp_path):
+    d, _, _, _, scratch, _ = _setup(hpc_home, tmp_path)
+    alias = tmp_path / "alias"
+    alias.symlink_to(scratch)
+    a, b = {"path": str(scratch), "mode": "rw"}, {"path": str(alias), "mode": "rw"}
+    d.settings.update_project("p1", {"clusters": {"hpc": {"extra_roots": [a, b]}}})
+    _write_script(scratch / "s.sh", partition="debug")
+    d.jobs.submit("p1", "hpc", str(alias), ["s.sh"], desc="a", wait_s=0)
+    row = d.db.one("SELECT workdir, real_workdir FROM jobs")
+    assert row["workdir"] == str(scratch) and row["real_workdir"] == str(scratch.resolve())
+    # The spelling the job was recorded under is no longer configured
+    d.settings.update_project("p1", {"clusters": {"hpc": {"extra_roots": [b]}}})
+    with pytest.raises(JobError) as e:
+        d.jobs.submit("p1", "hpc", str(alias), ["s.sh"], desc="b", wait_s=0)
+    assert e.value.code == "duplicate"
+    # Jobs recorded before the resolved location was kept still match by spelling
+    d.db.run("UPDATE jobs SET real_workdir = NULL, workdir = ?", (str(alias),))
+    with pytest.raises(JobError) as e:
+        d.jobs.submit("p1", "hpc", str(alias), ["s.sh"], desc="c", wait_s=0)
+    assert e.value.code == "duplicate"
+    assert d.db.one("SELECT COUNT(*) AS n FROM jobs")["n"] == 1
+
 def test_workdir_is_spelled_through_a_read_write_directory(hpc_home, tmp_path):
     d, _, _, _, _, _ = _setup(hpc_home, tmp_path)
     store = tmp_path / "store"

@@ -271,6 +271,7 @@ class JobService:
                     gpus=asked[f].gpus,
                     dispatch_token=token,
                     dispatch_attempted=0,
+                    real_workdir=real,
                 )
                 ids.append(jid)
                 self._preparing[jid] = submit_no
@@ -392,15 +393,19 @@ class JobService:
         """Refuse scripts that already have an active job in the same directory.
 
         Directories are compared by resolved location, since project directories
-        may alias each other and the same place can then be spelled differently;
-        a job whose directory is no longer configured is compared by spelling."""
+        may alias each other and the same place can then be spelled differently.
+        Jobs keep the location resolved at their submission, which holds however
+        the directories are configured later (an alias removed or reordered);
+        jobs recorded before that, without it, are mapped through the current
+        directories, or compared by spelling once theirs is no longer configured."""
         for f in files:
             for row in self.db.all(
-                "SELECT workdir, slurm_id, state FROM jobs WHERE project = ? AND cluster = ? "
-                "AND script = ? AND state IN (%s)" % slurm.marks(slurm.ACTIVE),
+                "SELECT workdir, real_workdir, slurm_id, state FROM jobs WHERE project = ? "
+                "AND cluster = ? AND script = ? AND state IN (%s)" % slurm.marks(slurm.ACTIVE),
                 (project, cluster, f) + slurm.ACTIVE,
             ):
-                if row["workdir"] == wd or remote_dirs.real_path(resolved, row["workdir"]) == real_wd:
+                if (row["real_workdir"] == real_wd or row["workdir"] == wd
+                        or remote_dirs.real_path(resolved, row["workdir"]) == real_wd):
                     raise JobError("duplicate", script=f, jobid=row["slurm_id"] or "-",
                                    state=row["state"])
 
