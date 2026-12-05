@@ -18,6 +18,8 @@ const state = {
   showHistory: false,
   batchFilterStatus: "all",
   batchFilterCluster: "",
+  // Jobs tab tables: 1-based page and rows per page
+  paging: { batches: { page: 1, size: 20 }, ops: { page: 1, size: 20 } },
   auditTool: "",
   auditLimit: 50,
 
@@ -29,6 +31,7 @@ const state = {
   approvals: [],
   approvalsHistory: [],
   jobsData: null,
+  jobsProject: null,        // project jobsData belongs to ("" = all projects)
   expandedBatches: {},      // key "proj::batch" -> job rows
   auditRows: [],
   snippetsCache: {},        // project -> { codex, opencode, ... }
@@ -347,6 +350,35 @@ function resetBatchFilters() {
   state.batchFilterCluster = "";
 }
 
+const PAGE_SIZES = [20, 50, 100];
+
+// The rows on a Jobs tab table's current page. Clamps the stored page first, so a list that
+// shrank under a live refresh shows its last page instead of an empty one.
+function pageRows(table, rows) {
+  const p = state.paging[table];
+  const pages = Math.max(1, Math.ceil(rows.length / p.size));
+  p.page = Math.min(Math.max(1, p.page), pages);
+  return rows.slice((p.page - 1) * p.size, p.page * p.size);
+}
+
+// Pager under a table, left out while every row fits on the smallest page size.
+// Call after pageRows() so the page shown is already clamped.
+function renderPager(table, total) {
+  if (total <= PAGE_SIZES[0]) return "";
+  const { page, size } = state.paging[table];
+  const pages = Math.ceil(total / size);
+  return `
+    <div class="pager" data-pager="${table}">
+      <span class="muted text-xs tabular">${esc(i18n.t("pagerStatus", { page, pages, total }))}</span>
+      <select class="select-compact" data-page-size aria-label="${esc(i18n.t("pagerSize"))}">
+        ${PAGE_SIZES.map((n) => `<option value="${n}"${n === size ? " selected" : ""}>${esc(i18n.t("pagerPerPage", { n }))}</option>`).join("")}
+      </select>
+      <button type="button" class="btn btn-subtle btn-xs" data-page-to="${page - 1}"${page <= 1 ? " disabled" : ""}>${esc(i18n.t("pagerPrev"))}</button>
+      <button type="button" class="btn btn-subtle btn-xs" data-page-to="${page + 1}"${page >= pages ? " disabled" : ""}>${esc(i18n.t("pagerNext"))}</button>
+    </div>
+  `;
+}
+
 async function refreshAll(eventsOrFlag = null) {
   if (!state.authenticated) return;
   const events = eventsOrFlag instanceof Set
@@ -422,6 +454,13 @@ async function refreshActiveTab() {
       if (state.batchFilterCluster) qs.push(`cluster=${encodeURIComponent(state.batchFilterCluster)}`);
       const data = await api(`/api/jobs${qs.length ? "?" + qs.join("&") : ""}`);
       if (!current()) return;
+      // Another project's tables start on page 1. Reset when its data arrives, not when the
+      // selector changes, so clicks on the previous project's pager in between cannot carry over.
+      if (project !== state.jobsProject) {
+        state.paging.batches.page = 1;
+        state.paging.ops.page = 1;
+      }
+      state.jobsProject = project;
       state.jobsData = data;
       const visibleKeys = new Set((state.jobsData.batches || []).map((b) => `${b.project}::${b.batch}`));
       for (const k of Object.keys(state.expandedBatches)) {
@@ -433,7 +472,8 @@ async function refreshActiveTab() {
           const [proj, batch] = k.split("::");
           try {
             const res = await api(`/api/jobs/${encodeURIComponent(proj)}/${encodeURIComponent(batch)}`);
-            if (current()) state.expandedBatches[k] = res.jobs || [];
+            // Skip a batch collapsed (or paged away from) while its rows were on the way.
+            if (current() && Object.hasOwn(state.expandedBatches, k)) state.expandedBatches[k] = res.jobs || [];
           } catch {
             if (current()) delete state.expandedBatches[k];
           }
@@ -1500,6 +1540,17 @@ function renderJobs() {
     }
     return true;
   });
+  const shownBatches = pageRows("batches", filteredBatches);
+  const shownOps = pageRows("ops", ops);
+  // Only batches on the shown page stay expanded, so live refreshes do not keep fetching
+  // job rows for batches that are off screen.
+  const shownKeys = new Set(shownBatches.map((b) => `${b.project}::${b.batch}`));
+  for (const k of Object.keys(state.expandedBatches)) {
+    if (!shownKeys.has(k)) delete state.expandedBatches[k];
+  }
+  // Older entries the server left out; the status filter "active" never misses any.
+  const truncated = data.truncated || {};
+  const batchesCap = state.batchFilterStatus === "active" ? null : truncated.batches;
 
   let html = `
     <div class="page-header">
@@ -1612,7 +1663,7 @@ function renderJobs() {
               </tr>
             </thead>
             <tbody>
-              ${filteredBatches.map((b) => {
+              ${shownBatches.map((b) => {
                 const key = `${b.project}::${b.batch}`;
                 const rows = state.expandedBatches[key];
                 const c = b.jobs || {};
@@ -1700,7 +1751,9 @@ function renderJobs() {
             </tbody>
           </table>
         </div>
+        ${renderPager("batches", filteredBatches.length)}
       `}
+      ${batchesCap ? `<p class="muted text-xs table-note">${esc(i18n.t("batchesTruncated", { n: batchesCap }))}</p>` : ""}
     </div>
   `;
 
@@ -1726,7 +1779,7 @@ function renderJobs() {
               </tr>
             </thead>
             <tbody>
-              ${ops.map((o) => {
+              ${shownOps.map((o) => {
                 const sp = o.spec || {};
                 const cmdText = o.kind === "exec" ? (sp.command || "") : `${sp.src || ""} -> ${sp.dst || ""}`;
                 const isExpanded = state.expandedOps.has(o.id);
@@ -1757,7 +1810,9 @@ function renderJobs() {
             </tbody>
           </table>
         </div>
+        ${renderPager("ops", ops.length)}
       `}
+      ${truncated.ops ? `<p class="muted text-xs table-note">${esc(i18n.t("opsTruncated", { n: truncated.ops }))}</p>` : ""}
     </div>
   `;
 
@@ -1769,6 +1824,7 @@ function renderJobs() {
   if (cf) {
     cf.onchange = () => {
       state.batchFilterCluster = cf.value;
+      state.paging.batches.page = 1;
       refreshActiveTab();
     };
   }
@@ -1776,8 +1832,23 @@ function renderJobs() {
   el.querySelectorAll("[data-batch-filter]").forEach((btn) => {
     btn.onclick = () => {
       state.batchFilterStatus = btn.dataset.batchFilter;
+      state.paging.batches.page = 1;
       renderJobs();
     };
+  });
+
+  el.querySelectorAll("[data-pager]").forEach((pager) => {
+    const table = pager.dataset.pager;
+    const go = (patch) => {
+      Object.assign(state.paging[table], patch);
+      renderJobs();
+      // A shorter page pulls the pager up; keep it on screen under the pointer.
+      el.querySelector(`[data-pager="${table}"]`)?.scrollIntoView({ block: "nearest" });
+    };
+    pager.querySelectorAll("[data-page-to]").forEach((btn) => {
+      btn.onclick = () => go({ page: Number(btn.dataset.pageTo) });
+    });
+    pager.querySelector("[data-page-size]").onchange = (e) => go({ page: 1, size: Number(e.target.value) });
   });
 
   el.querySelectorAll("[data-expand-batch]").forEach((btn) => {

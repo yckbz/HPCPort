@@ -28,6 +28,13 @@ def test_web_js_syntax_and_contracts():
     # drafts restored by a live refresh would turn into a blank (unlimited) limit.
     assert '<input type="text" inputmode="decimal" autocomplete="off" spellcheck="false" name="${f.key}"' in app_js
     assert '<input type="number" step="${f.integer' not in app_js
+    # Job rows that arrive after their batch was collapsed or paged away must not reopen it.
+    assert "if (current() && Object.hasOwn(state.expandedBatches, k)) state.expandedBatches[k]" in app_js
+    # Jobs tab pages reset when another project's data arrives, not in the project selector,
+    # so a click on the previous project's pager before that cannot carry over.
+    assert "if (project !== state.jobsProject) {" in app_js
+    selector = app_js.split('document.getElementById("project-select").onchange', 1)[1].split("};", 1)[0]
+    assert "paging" not in selector
 
     node = shutil.which("node")
     if node:

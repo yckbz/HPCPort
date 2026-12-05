@@ -1172,6 +1172,17 @@ tr:last-child td { border-bottom: none; }
   flex-wrap: wrap;
 }
 
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+.table-note { margin: 10px 0 0; }
+
 .flex-between {
   display: flex;
   align-items: center;
