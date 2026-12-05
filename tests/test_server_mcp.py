@@ -2188,7 +2188,7 @@ def test_snippets_launch_hpcport_by_absolute_path():
 
 
 def test_hpcport_command_never_relies_on_path(tmp_path, monkeypatch):
-    from hpcport import server
+    from hpcport import config
 
     venv_bin = tmp_path / "venv" / "bin"
     venv_bin.mkdir(parents=True)
@@ -2197,29 +2197,59 @@ def test_hpcport_command_never_relies_on_path(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "executable", str(python))
 
     # Nothing next to the interpreter and nothing on PATH: run the module.
-    monkeypatch.setattr(server.shutil, "which", lambda name: None)
-    assert server._hpcport_command() == [str(python), "-m", "hpcport.cli"]
+    monkeypatch.setattr(config.shutil, "which", lambda name: None)
+    assert config.hpcport_command() == [str(python), "-m", "hpcport.cli"]
 
     # The console script beside the interpreter.
     script = venv_bin / "hpcport"
     script.write_text("#!%s\n" % python)
     script.chmod(0o755)
-    assert server._hpcport_command() == [str(script)]
+    assert config.hpcport_command() == [str(script)]
 
     # A PATH entry of the same install wins (shorter, e.g. ~/.local/bin/hpcport).
     link_dir = tmp_path / "local" / "bin"
     link_dir.mkdir(parents=True)
     (link_dir / "hpcport").symlink_to(script)
-    monkeypatch.setattr(server.shutil, "which", lambda name: str(link_dir / "hpcport"))
-    assert server._hpcport_command() == [str(link_dir / "hpcport")]
+    monkeypatch.setattr(config.shutil, "which", lambda name: str(link_dir / "hpcport"))
+    assert config.hpcport_command() == [str(link_dir / "hpcport")]
 
     # A PATH entry of another install is ignored.
     other = tmp_path / "other-hpcport"
     other.write_text("#!/somewhere/else/python\n")
     other.chmod(0o755)
-    monkeypatch.setattr(server.shutil, "which", lambda name: str(other))
-    assert server._hpcport_command() == [str(script)]
-    assert all(Path(p).is_absolute() for p in server._hpcport_command()[:1])
+    monkeypatch.setattr(config.shutil, "which", lambda name: str(other))
+    assert config.hpcport_command() == [str(script)]
+    assert all(Path(p).is_absolute() for p in config.hpcport_command()[:1])
+
+
+def test_doctor_shows_the_command_snippets_use(hpc_home, tmp_path, monkeypatch, capsys):
+    import argparse
+    import shlex
+
+    from hpcport import cli, stdio_bridge
+
+    monkeypatch.setattr(stdio_bridge, "_daemon_alive", lambda port: False)
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    python = venv_bin / "python"
+    python.write_text("")
+    monkeypatch.setattr(sys, "executable", str(python))
+    monkeypatch.setattr(config.shutil, "which", lambda name: None)
+
+    def doctor() -> dict:
+        cli._cmd_doctor(argparse.Namespace(port=8765, json=True))
+        return json.loads(capsys.readouterr().out)
+
+    # Not on PATH (e.g. a venv install): the console script beside the
+    # interpreter, not the interpreter itself.
+    script = venv_bin / "hpcport"
+    script.write_text("#!%s\n" % python)
+    script.chmod(0o755)
+    assert doctor()["hpcport_bin"] == str(script)
+
+    # No console script at all: the module invocation, ready to paste.
+    script.unlink()
+    assert doctor()["hpcport_bin"] == shlex.join([str(python), "-m", "hpcport.cli"])
 
 
 def test_project_patch_refuses_stale_base_version(hpc_home, tmp_path):

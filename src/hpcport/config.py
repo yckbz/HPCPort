@@ -18,6 +18,8 @@ import dataclasses
 import math
 import os
 import re
+import shutil
+import sys
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -627,6 +629,41 @@ def resolve_project_by_cwd(cwd: str | Path, projects: dict[str, Project]) -> str
             if best is None or depth > best[0]:
                 best = (depth, pname)
     return best[1] if best else None
+
+
+def _shebang_python(script: str) -> str | None:
+    try:
+        with open(script, "rb") as f:
+            line = f.readline(4096)
+    except OSError:
+        return None
+    if not line.startswith(b"#!"):
+        return None
+    parts = line[2:].decode("utf-8", "replace").split()
+    return parts[0] if parts else None
+
+
+def hpcport_command() -> list[str]:
+    """Absolute command that runs the CLI of this very HPCPort install.
+
+    Copied MCP configs must not rely on PATH: agents started from a GUI
+    (Dock, launcher, IDE) often lack ~/.local/bin and friends, and a bare
+    `hpcport` then fails to start. Prefer the `hpcport` found on PATH when
+    it runs with this interpreter (shortest, survives venv rebuilds behind a
+    symlink), then the console script next to this interpreter, then the
+    interpreter itself.
+    """
+    python = os.path.normpath(os.path.abspath(sys.executable))
+    on_path = shutil.which("hpcport")
+    if on_path:
+        on_path = os.path.abspath(on_path)
+        shebang = _shebang_python(on_path)
+        if shebang and os.path.normpath(shebang) == python:
+            return [on_path]
+    sibling = os.path.join(os.path.dirname(python), "hpcport")
+    if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
+        return [sibling]
+    return [python, "-m", "hpcport.cli"]
 
 
 def preset_to_dict(p: ClusterPreset) -> dict:

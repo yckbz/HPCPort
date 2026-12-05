@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import secrets
+import shlex
 import shutil
 import socket
 import sys
@@ -250,7 +251,8 @@ def _cmd_snippets(args) -> None:
 
 def _cmd_doctor(args) -> None:
     port = _port(args)
-    bin_path = shutil.which("hpcport") or sys.executable
+    # The same command the MCP snippets launch, so it can be pasted into a config.
+    bin_path = shlex.join(config.hpcport_command())
     alive = stdio_bridge._daemon_alive(port)
     info = {
         "python": sys.version.split()[0],

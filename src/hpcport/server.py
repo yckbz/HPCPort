@@ -17,10 +17,7 @@ import contextvars
 import hmac
 import json
 import logging
-import os
 import shlex
-import shutil
-import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -500,41 +497,6 @@ def build_mcp(daemon) -> MCPServer:
     return mcp
 
 
-def _shebang_python(script: str) -> str | None:
-    try:
-        with open(script, "rb") as f:
-            line = f.readline(4096)
-    except OSError:
-        return None
-    if not line.startswith(b"#!"):
-        return None
-    parts = line[2:].decode("utf-8", "replace").split()
-    return parts[0] if parts else None
-
-
-def _hpcport_command() -> list[str]:
-    """Absolute command that runs the CLI of this very HPCPort install.
-
-    Copied MCP configs must not rely on PATH: agents started from a GUI
-    (Dock, launcher, IDE) often lack ~/.local/bin and friends, and a bare
-    `hpcport` then fails to start. Prefer the `hpcport` found on PATH when
-    it runs with this interpreter (shortest, survives venv rebuilds behind a
-    symlink), then the console script next to this interpreter, then the
-    interpreter itself.
-    """
-    python = os.path.normpath(os.path.abspath(sys.executable))
-    on_path = shutil.which("hpcport")
-    if on_path:
-        on_path = os.path.abspath(on_path)
-        shebang = _shebang_python(on_path)
-        if shebang and os.path.normpath(shebang) == python:
-            return [on_path]
-    sibling = os.path.join(os.path.dirname(python), "hpcport")
-    if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
-        return [sibling]
-    return [python, "-m", "hpcport.cli"]
-
-
 def _mcp_snippets(project_name: str, port: int,
                   command: list[str] | None = None) -> dict[str, dict]:
     """Return copy-ready MCP client configs for the Web dashboard and CLI.
@@ -547,9 +509,9 @@ def _mcp_snippets(project_name: str, port: int,
       - ``project``: bound to this project. Keep it in the project's own config
         so each session still loads exactly one HPCPort entry.
     ``alt`` is an optional one-line alternative (pinned project or HTTP URL).
-    Stdio snippets launch HPCPort by absolute path (see ``_hpcport_command``).
+    Stdio snippets launch HPCPort by absolute path (see ``config.hpcport_command``).
     """
-    cmd = list(command or _hpcport_command())
+    cmd = list(command or config.hpcport_command())
     exe, pre = cmd[0], cmd[1:]
     http_url = "http://127.0.0.1:%d/p/%s/mcp" % (port, project_name)
     pinned = json.dumps(pre + ["mcp", "--project", project_name])
