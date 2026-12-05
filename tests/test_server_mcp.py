@@ -2222,6 +2222,24 @@ def test_hpcport_command_never_relies_on_path(tmp_path, monkeypatch):
     assert all(Path(p).is_absolute() for p in config.hpcport_command()[:1])
 
 
+def test_initialize_reports_hpcport_version(hpc_home, tmp_path):
+    from hpcport import __version__
+
+    d, ex, app, opened, remote, local_dir = _make_app(hpc_home, tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        r = client.post(
+            "/p/demo/mcp",
+            headers={"Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                             "clientInfo": {"name": "version-test", "version": "1.0"}}},
+        )
+        assert r.status_code == 200, r.text
+        info = r.json()["result"]["serverInfo"]
+    assert info["name"] == "hpcport"
+    assert info["version"] == __version__ != ""
+
+
 def test_doctor_shows_the_command_snippets_use(hpc_home, tmp_path, monkeypatch, capsys):
     import argparse
     import shlex

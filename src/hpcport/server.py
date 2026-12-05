@@ -38,7 +38,7 @@ from starlette.responses import (
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import config, messages
+from . import __version__, config, messages
 from . import prompts as P
 from .approvals import ApprovalError
 from .attach import AttachError
@@ -126,6 +126,7 @@ def _project_and_session(ctx: Context, daemon=None) -> tuple[str | None, str]:
 def build_mcp(daemon) -> MCPServer:
     mcp = MCPServer(
         "hpcport",
+        version=__version__,
         instructions=(
             "HPCPort compute-server gateway and Slurm job manager. "
             "Call `info` first to inspect this project's attached compute servers, remote roots, "
