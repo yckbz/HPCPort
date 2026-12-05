@@ -329,6 +329,7 @@ def test_retire_project_preserves_history_and_reserves_name(hpc_home, tmp_path):
         assert d.approvals.get(shared)["state"] == "pending"
         history = client.get("/api/jobs?project=demo").json()
         assert len(history["batches"]) == 32 and history["standing"] is None
+        assert history["truncated"] == {"batches": None, "ops": None}
         assert client.get("/api/jobs/demo/experiment").json()["jobs"][0]["id"] == job["id"]
         assert "echo sample" in client.get(f"/api/job/{job['id']}/files").json()["script"]
         decisions = client.get("/api/approvals?project=demo&all=1").json()["approvals"]
@@ -817,6 +818,48 @@ def test_web_ui_static_assets_and_rest_lifecycle(hpc_home, tmp_path):
         # Jobs & Audit endpoints respond cleanly
         assert client.get("/api/jobs?project=demo").status_code == 200
         assert client.get("/api/audit?project=demo").status_code == 200
+
+
+def test_web_jobs_list_reports_entries_left_out(hpc_home, tmp_path):
+    d, _, app, _, remote, _ = _make_app(hpc_home, tmp_path)
+    workdir = str(remote / "demo_slurm")
+
+    def add_batch(name, state, changed):
+        d.db.insert("batches", project="demo", batch=name, cluster="gpu01",
+                    workdir=workdir, desc=name, created=changed)
+        d.db.insert("jobs", project="demo", batch=name, cluster="gpu01", submit_no=1,
+                    workdir=workdir, script="run.sh", state=state,
+                    t_register=changed, changed=changed)
+
+    def add_op():
+        d.db.insert("ops", project="demo", kind="exec", cluster="bare1",
+                    spec=json.dumps({"command": "true"}), limit_s=60, state="ended",
+                    started=1)
+
+    add_batch("live", "running", 1)
+    for i in range(30):
+        add_batch(f"done-{i:02d}", "done", i + 2)
+    for _ in range(100):
+        add_op()
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        assert client.post("/api/auth/pin", json={"pin": d.pairing_pin},
+                           headers={"X-HPCPort-UI": "1"}).status_code == 200
+        # Exactly at the caps: everything is listed and nothing is reported missing.
+        r = client.get("/api/jobs?project=demo").json()
+        assert len(r["batches"]) == 31 and len(r["ops"]) == 100
+        assert r["truncated"] == {"batches": None, "ops": None}
+
+        # One past the caps: the oldest finished batch and the oldest op (id 1) are left
+        # out, while the unfinished batch stays listed first.
+        add_batch("oldest", "failed", 0)
+        add_op()
+        r = client.get("/api/jobs?project=demo").json()
+        names = [b["batch"] for b in r["batches"]]
+        assert names[:2] == ["live", "done-29"] and len(names) == 31 and "oldest" not in names
+        assert [o["id"] for o in r["ops"]] == list(range(101, 1, -1))
+        assert r["truncated"] == {"batches": 30, "ops": 100}
+        # The CLI text is built from the same capped lists.
+        assert "oldest" not in r["text"]
 
 
 @contextmanager

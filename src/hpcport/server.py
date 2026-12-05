@@ -57,6 +57,10 @@ ToolErrors = (JobError, WaitError, GatewayError, SettingError, ConfigError)
 COOKIE_NAME = "hpcport_session"
 VALID_TABS = ("approvals", "jobs", "audit", "settings")
 WEB_DIR = Path(__file__).resolve().parent / "web"
+# GET /api/jobs lists every unfinished batch plus this many of the latest finished batches,
+# and this many of the latest ops; a retired project's history is listed whole.
+WEB_RECENT_BATCHES = 30
+WEB_RECENT_OPS = 100
 
 
 def arg(description: str):
@@ -932,8 +936,20 @@ def build_app(daemon, start_loop: bool = True) -> Starlette:
         cluster = request.query_params.get("cluster") or None
         with daemon.lock:
             retired = project in daemon.settings.retired_projects
-            batches = daemon.jobs.overview(project=project, recent=None if retired else 30, cluster=cluster)
-            ops = daemon.gateway.list(project=project, every=True, limit=None if retired else 100)
+            batch_cap = None if retired else WEB_RECENT_BATCHES
+            op_cap = None if retired else WEB_RECENT_OPS
+            # Read one entry past each cap to tell whether older ones are left out.
+            batches = daemon.jobs.overview(project=project, cluster=cluster,
+                                           recent=None if batch_cap is None else batch_cap + 1)
+            ops = daemon.gateway.list(project=project, every=True,
+                                      limit=None if op_cap is None else op_cap + 1)
+            # Finished batches come last, newest first, so the extra one is at the end.
+            more_batches = batch_cap is not None and sum(b["finished"] for b in batches) > batch_cap
+            if more_batches:
+                batches.pop()
+            more_ops = op_cap is not None and len(ops) > op_cap
+            if more_ops:
+                ops.pop()
             unreg = daemon.jobs.unregistered(project=project)
             usage = {}
             if project and project in daemon.projects:
@@ -945,6 +961,9 @@ def build_app(daemon, start_loop: bool = True) -> Starlette:
             "text": messages.jobs_overview(batches, ops, unreg),
             "batches": batches,
             "ops": ops,
+            # The cap that left older entries out, or None when nothing is left out.
+            "truncated": {"batches": batch_cap if more_batches else None,
+                          "ops": op_cap if more_ops else None},
             "unregistered": unreg,
             "usage": usage,
             "standing": standing,
