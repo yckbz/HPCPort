@@ -2,7 +2,7 @@
 
 Supports both Slurm login nodes (`scheduler: slurm`) and bare SSH compute
 servers (`scheduler: none`). Commands run detached via setsid under
-<root>/.hpcport/ops/<op_id>/, with process-group timeout enforcement, leftover
+<root>/.hpcport/ops/<op_id>_<token>/, with process-group timeout enforcement, leftover
 child cleanup, head+tail output truncation, and guard.py safety checks.
 """
 
@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import posixpath
+import secrets
 import shlex
 import shutil
 import signal
@@ -587,7 +588,9 @@ class GatewayService:
                 spec=json.dumps(args, ensure_ascii=False), limit_s=limit,
                 state="running", started=self.now(),
             )
-            d = "%s/%s/%d" % (cl.root.rstrip("/"), OPS_DIR, op_id)
+            # Op IDs are unique only within one state database. A random suffix keeps
+            # installations sharing a remote root apart, whatever their databases' origin.
+            d = "%s/%s/%d_%s" % (cl.root.rstrip("/"), OPS_DIR, op_id, secrets.token_hex(6))
             self.db.update("ops", {"id": op_id}, dir=d)
             self._inline.add(op_id)
             done = [
@@ -677,7 +680,8 @@ class GatewayService:
             "done; return 1; }\n"
             "if ! __hpcp_in %(dirs)s; then echo 'HPCP_ERR outside'\n"
             "elif ! __hpcp_in %(need)s; then echo 'HPCP_ERR readonly'\n"
-            "elif ! mkdir -p \"$d\"; then echo 'HPCP_ERR mkdir'\n"
+            # A leftover directory would hand its old rc to this op: never reuse one.
+            "elif ! mkdir -p -- \"${d%%/*}\" || ! mkdir -- \"$d\"; then echo 'HPCP_ERR mkdir'\n"
             "else\n"
             "%(clean)s"
             "find %(ops)s -mindepth 1 -maxdepth 1 -type d -mtime +%(keep)d "
