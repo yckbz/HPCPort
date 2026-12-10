@@ -221,7 +221,8 @@ def build_mcp(daemon) -> MCPServer:
             watches = scix(ctx)
             if watches and tool == "submit" and getattr(e, "code", None) == "unreachable_dispatch":
                 track(ctx, proj, skey, "batch", e.params.get("batch"), submit_no=e.params.get("submit_no"))
-            text, is_err, res_tag = messages.error(e), True, "error: " + getattr(e, "code", str(e))
+            text = messages.error(e, conversation=bool(watches))
+            is_err, res_tag = True, "error: " + getattr(e, "code", str(e))
         with daemon.lock:
             audit(proj, skey, tool, args, res_tag)
         # A reply to a client that has gone reaches nobody: leave its notices
@@ -256,6 +257,7 @@ def build_mcp(daemon) -> MCPServer:
             result = daemon.gateway.exec(
                 project, cluster, command, cwd, upload or (), timeout_s, background,
                 on_tick=tick, approval_wait_s=0 if watches else None,
+                settle_s=P.SCIX_SETTLE_S if watches else None,
             )
             op = result["op"]
             approval = op["spec"].get("approval_id")
@@ -265,7 +267,7 @@ def build_mcp(daemon) -> MCPServer:
                     outcomes.append(watches.operation_outcome(op))
                 if approval:
                     outcomes.append(watches.outcome(project, "approval", approval, "approved"))
-            return messages.gateway_ok(result)
+            return messages.gateway_ok(result, conversation=bool(watches))
 
         return await run_tool(
             ctx, "remote_exec", args, fn, outcomes=outcomes,
@@ -288,6 +290,7 @@ def build_mcp(daemon) -> MCPServer:
             result = daemon.gateway.transfer(
                 project, src, dst, exclude or (), timeout_s, background,
                 on_tick=tick, approval_wait_s=0 if watches else None,
+                settle_s=P.SCIX_SETTLE_S if watches else None,
             )
             op = result["op"]
             approval = op["spec"].get("approval_id")
@@ -297,7 +300,7 @@ def build_mcp(daemon) -> MCPServer:
                     outcomes.append(watches.operation_outcome(op))
                 if approval:
                     outcomes.append(watches.outcome(project, "approval", approval, "approved"))
-            return messages.gateway_ok(result)
+            return messages.gateway_ok(result, conversation=bool(watches))
 
         return await run_tool(
             ctx, "transfer", args, fn, outcomes=outcomes,
@@ -315,7 +318,7 @@ def build_mcp(daemon) -> MCPServer:
             result = daemon.gateway.stop(p, id, by="agent")
             if watches and result["status"] == "ended":
                 outcomes.append(watches.operation_outcome(result["op"]))
-            return messages.gateway_ok(result)
+            return messages.gateway_ok(result, conversation=bool(watches))
 
         return await run_tool(ctx, "remote_stop", {"id": id}, fn, outcomes=outcomes)
 
@@ -447,7 +450,7 @@ def build_mcp(daemon) -> MCPServer:
                     project, session, call_id=_ctx_header(ctx, "x-hpcport-scix-call"),
                     groups=plain, fail_frac=fail_frac, timeout_h=timeout_h, note=note,
                 )
-                return f"Registered background wait #{wait_id}. HPCPort will notify this session when the wait resolves."
+                return P.SCIX_WAIT_REGISTERED.format(wait_id=wait_id)
 
             return await run_tool(ctx, "wait_for", args, register, locked=True)
         stop = threading.Event()
@@ -544,7 +547,7 @@ def build_mcp(daemon) -> MCPServer:
                 raise JobError("project_retired", project=p)
             proj = daemon.projects.get(p) if p else None
             text = messages.server_instructions(
-                proj, cwd=None if p else _ctx_cwd(ctx))
+                proj, cwd=None if p else _ctx_cwd(ctx), conversation=bool(scix(ctx)))
             if proj is not None:
                 daemon.waits.init_cursor(proj.name, s)
                 text += messages.budget_section(daemon.submits.status(proj.name))
@@ -563,7 +566,8 @@ def build_mcp(daemon) -> MCPServer:
         return await run_tool(
             ctx, "propose_preset", args,
             lambda p, s, tick: messages.propose_ok(
-                daemon.settings.propose_preset(p, cluster, changes, summary)
+                daemon.settings.propose_preset(p, cluster, changes, summary),
+                conversation=bool(scix(ctx)),
             ),
             locked=True,
         )

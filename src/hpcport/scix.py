@@ -23,10 +23,29 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from . import config, messages, slurm
+from . import prompts as P
 from .cli import _write_atomic
 from .daemon import Daemon
 from .server import COOKIE_NAME, build_app
 from .waits import parse_op_item, wait_items
+
+
+def tool_definition(tool: dict) -> dict:
+    """Adapt one MCP tool definition (name, description, inputSchema) to SciX."""
+    name = tool["name"]
+    schema = json.loads(json.dumps(tool["inputSchema"]))
+    properties = schema.get("properties", {})
+    for omitted in P.SCIX_OMITTED_ARGS.get(name, ()):
+        properties.pop(omitted, None)
+        if omitted in schema.get("required", ()):
+            schema["required"].remove(omitted)
+    for (owner, argument), description in P.SCIX_ARGS.items():
+        if owner == name:
+            properties[argument]["description"] = description
+    description = tool["description"]
+    if name in P.SCIX_TOOLS:
+        description = P.SCIX_TOOLS[name].format(settle_s=P.SCIX_SETTLE_S)
+    return {"name": name, "description": description, "inputSchema": schema}
 
 
 class ImportBlocked(Exception):
@@ -315,7 +334,8 @@ class SessionWatches:
                 return None
             result = op["result"] or {}
             status = self.operation_status(op)
-            return status, f"Operation op:{subject} ({op['kind']}) {status}; exit code {result.get('rc')}."
+            return status, P.SCIX_OP_ENDED.format(id=subject, kind=op["kind"], status=status,
+                                                  rc=result.get("rc"))
         if kind == "approval":
             item = self.daemon.approvals.get(int(subject))
             if item is None or item["project"] != project:
@@ -323,8 +343,9 @@ class SessionWatches:
             if item["state"] == "pending":
                 return None
             state = item["state"]
-            note = " The exact original request can use the one-time authorization." if state == "approved" else ""
-            return state, f"HPCPort approval #{subject} is {state}.{note}"
+            # A gateway approval grants one run of the exact request that asked for it.
+            retry = P.SCIX_APPROVAL_RETRY if state == "approved" else ""
+            return state, P.SCIX_APPROVAL_DECIDED.format(approval=subject, state=state, retry=retry)
         batch = self.daemon.jobs.summary(project, subject)
         if batch is None:
             return "lost", f"Batch {subject} is unavailable."
@@ -511,7 +532,7 @@ def serve(home: Path):
         daemon.global_cfg = dataclasses.replace(daemon.global_cfg, port=port)
         transport = DesktopTransport(daemon, token)
         ready = config.run_dir() / "scix.json"
-        _write_atomic(ready, json.dumps({"port": port, "token": token, "protocol": 5}), 0o600)
+        _write_atomic(ready, json.dumps({"port": port, "token": token, "protocol": 6}), 0o600)
         try:
             uvicorn.Server(uvicorn.Config(
                 transport, log_level="warning", access_log=False, timeout_graceful_shutdown=3,

@@ -51,16 +51,8 @@ function dashboardResponse(upstream, downstream) {
   });
 }
 
-function toolDescription(name, description) {
-  if (name === "wait_for") return "Register a durable background wait for batch and operation groups. Returns immediately. Member cards update independently. The wait wakes this conversation once when its condition is met, its deadline passes, or an explicitly set failure threshold is crossed.";
-  if (name === "submit") return "Submit existing Slurm scripts under a batch and attach the batch to this conversation. " +
-    "If approval is needed, the job card shows the request and the submission proceeds automatically after the user approves. " +
-    "Use the project's approved server and writable working directory. Include resource and time directives in the scripts.";
-  if (name === "remote_exec" || name === "transfer") return description + " SciX defaults to background execution. A pending approval is reported to this conversation when decided.";
-  return description;
-}
-
-function modelOptions(name, schema) {
+// tools.generated.js already carries the SciX descriptions and parameters (see build.py).
+function modelOptions(schema) {
   function nativeSchema(property) {
     if (property.$ref) {
       const definition = schema.$defs?.[property.$ref.replace("#/$defs/", "")];
@@ -84,10 +76,6 @@ function modelOptions(name, schema) {
   }
   const parameters = nativeSchema(schema).properties ?? {};
   delete parameters.ctx;
-  if (name === "wait_for" || name === "submit") delete parameters.wait_s;
-  if (name === "remote_exec" || name === "transfer") {
-    parameters.background = { type: "boolean", description: "Run asynchronously. Default true.", default: true };
-  }
   return parameters;
 }
 
@@ -223,8 +211,8 @@ export function apply(ctx) {
   for (const { name, description, inputSchema } of toolDefinitions) {
     ctx.tools.register(defineTool({
       name: prefix + name,
-      description: toolDescription(name, description),
-      parameters: modelOptions(name, inputSchema),
+      description,
+      parameters: modelOptions(inputSchema),
       output: {
         schema: {
           type: "object",
@@ -246,14 +234,15 @@ export function apply(ctx) {
             id: randomBytes(8).toString("hex"), tab: params.tab ?? "approvals", createdAt: Date.now(),
             sessionId: exec.agent.id,
           };
-          return { text: "Requested the HPCPort workbench in SciX.", hpcportOutcomes: [] };
+          return {
+            text: "Asked SciX to open the HPCPort management page. It opens if the user is viewing this conversation.",
+            hpcportOutcomes: [],
+          };
         }
         const cwd = ctx.workingDirectory.get(exec.agent.session);
         if (!cwd) throw new Error("Open a SciX local project to use HPCPort.");
         await prepareStorage();
-        const args = { ...params };
-        if ((name === "remote_exec" || name === "transfer") && args.background === undefined) args.background = true;
-        const result = await engine.rpc("tools/call", { name, arguments: args }, {
+        const result = await engine.rpc("tools/call", { name, arguments: params }, {
           cwd, owner: exec.agent.id, callId: exec.callId, signal: exec.signal,
         });
         const text = result.content.filter(part => part.type === "text").map(part => part.text).join("\n");

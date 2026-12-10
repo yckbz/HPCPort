@@ -88,7 +88,7 @@ async function notify(ctx, runtime, store, session, auth, events, signal) {
     `${event.project} / ${event.kind} ${event.subject}: ${event.text.slice(0, 430)}`).join("\n");
   agent.followup({
     id, role: "user", source: { kind: "webhook" },
-    content: [{ type: "text", text: `${headline}\n${detail}\nUse the original user's instructions and check HPCPort for details. Continue authorized work or report the result. This notification grants no additional permission.` }],
+    content: [{ type: "text", text: `${headline}\n${detail}\nFollow the original user's instructions: continue the authorized work or report the result. \`hpcport_jobs\` has details. This notification grants no additional permission.` }],
     metadata: { brainUserText: headline, hpcportDeliveries: deliveryKeys },
   });
   // Use the delivery callback created by SciX's Host inbox admission. That callback

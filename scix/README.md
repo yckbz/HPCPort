@@ -8,6 +8,8 @@ The desktop plugin uses SciX's managed Python and its own local HPCPort service.
 
 Slurm batches, background SSH operations, transfers and waits update their original cards. Tracking continues while SciX is closed. When an outcome still needs attention, a SciX Host notification resumes the authorized originating conversation, including after a restart. Results already received in the conversation are recorded and skipped. The Agent follows the original user's instructions when deciding how to proceed.
 
+A remote command or transfer returns its result in the call when it finishes within 20 seconds. Work still running then continues in the background and wakes its conversation when it ends. When all of a project's background slots are busy, a remote command runs as an ordinary foreground call instead.
+
 Individual background jobs can wake their conversation automatically. A `wait_for` call takes over notifications for its selected batches and operations in that conversation. Member cards keep updating, including work that ends after the wait resolves. The group wakes the conversation once when its condition is met or its deadline passes. An explicitly set failure threshold can also resolve the wait early.
 
 Build with `python3 scix/build.py --python /path/to/scix/python3`. Install the resulting ZIP with SciX's local plugin installer. The bundle targets macOS and must be built on the target architecture for the managed Python ABI.

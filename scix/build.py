@@ -38,16 +38,18 @@ def main():
             "--python", args.python, "-r", str(SOURCE / "requirements.lock"),
         )
         shutil.copytree(ROOT / "src" / "hpcport", python / "hpcport", ignore=shutil.ignore_patterns("__pycache__"))
-        # Derive the native tool schemas from the same definitions exposed to other MCP clients.
+        # Derive the native tool schemas from the same definitions exposed to other MCP clients,
+        # with the SciX wording and parameters from prompts.py.
         with tempfile.TemporaryDirectory() as home:
             generate = """
 import asyncio
 from hpcport.daemon import Daemon
+from hpcport.scix import tool_definition
 from hpcport.server import build_mcp
 import json
 tools = asyncio.run(build_mcp(Daemon()).list_tools())
 print('export const toolDefinitions = ' + json.dumps([
-    tool.model_dump(by_alias=True, include={'name','description','input_schema'})
+    tool_definition(tool.model_dump(by_alias=True, include={'name','description','input_schema'}))
     for tool in tools
 ], indent=2) + ';')
 """

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shlex
 
@@ -9,7 +10,9 @@ import pytest
 from starlette.testclient import TestClient
 
 from hpcport import config
-from hpcport.scix import DesktopTransport, ImportBlocked, SessionWatches, initialize_data
+from hpcport import prompts as P
+from hpcport.scix import DesktopTransport, ImportBlocked, SessionWatches, initialize_data, tool_definition
+from hpcport.server import build_mcp
 from tests.test_server_mcp import _make_app, _mcp_call, _mcp_init_legacy
 
 
@@ -128,7 +131,7 @@ def test_native_wait_owns_its_operations_through_resolution_and_reload(
         }
         for req_id in (2, 3):
             result = _mcp_call(client, "/mcp", sid, req_id, "tools/call", args)["result"]
-            assert "Registered background wait #1" in result["content"][0]["text"]
+            assert "Registered wait #1" in result["content"][0]["text"]
         assert client.get(queue).json() == []
 
         if condition != "prequeued":
@@ -277,3 +280,74 @@ def test_management_opens_with_the_origin_projects_canonical_binding(hpc_home, t
         projects = client.get("/scix/projects").json()
         assert projects["project"] is None
         assert projects["projects"] == [{"name": "demo", "cwd": str(local), "clusters": ["bare1", "gpu01"]}]
+
+
+def test_conversation_exec_returns_short_output_and_wakes_only_for_long_work(hpc_home, tmp_path, monkeypatch):
+    daemon, _, _, _, _, local = _make_app(hpc_home, tmp_path)
+    monkeypatch.setattr(P, "SCIX_SETTLE_S", 0.5)
+    desktop = DesktopTransport(daemon, "test-secret", start_loop=False)
+    owner = "exec-session"
+    with TestClient(
+        desktop, base_url="http://127.0.0.1:8765",
+        headers={"x-hpcport-desktop": "test-secret", "x-hpcport-client": owner,
+                 "x-hpcport-scix-call": "short-call", **config.cwd_headers(str(local))},
+    ) as client:
+        sid = _mcp_init_legacy(client, "/mcp")
+        short = _mcp_call(client, "/mcp", sid, 2, "tools/call", {
+            "name": "remote_exec", "arguments": {"cluster": "bare1", "command": "echo QUICK"},
+        })["result"]
+        assert not short["isError"] and "QUICK" in short["content"][0]["text"]
+        assert short["_meta"]["hpcportOutcomes"]
+        watched = "SELECT kind FROM scix_watches WHERE session_key = ?"
+        assert daemon.db.all(watched, (owner,)) == []
+
+        client.headers["x-hpcport-scix-call"] = "long-call"
+        long = _mcp_call(client, "/mcp", sid, 3, "tools/call", {
+            "name": "remote_exec", "arguments": {"cluster": "bare1", "command": "sleep 30"},
+        })["result"]
+        text = long["content"][0]["text"]
+        assert "still running" in text and "woken when it ends" in text
+        op = daemon.db.one("SELECT * FROM ops ORDER BY id DESC LIMIT 1")
+        # The settled command keeps the background time limit instead of the 120 s foreground one.
+        assert op["state"] == "running" and op["limit_s"] == daemon.projects["demo"].clusters["bare1"].exec_timeout_s
+        spec = json.loads(op["spec"])
+        assert spec["background"] is False and spec["settle"] is True
+        assert daemon.db.all(watched, (owner,)) == [{"kind": "op"}]
+        daemon.gateway.stop("demo", op["id"], by="agent")
+
+
+def test_conversation_tool_definitions_describe_the_conversation_behaviour(hpc_home):
+    from hpcport.daemon import Daemon
+
+    tools = [tool_definition(tool.model_dump(by_alias=True, include={"name", "description", "input_schema"}))
+             for tool in asyncio.run(build_mcp(Daemon()).list_tools())]
+    by_name = {tool["name"]: tool for tool in tools}
+    assert len(by_name) == 10 and set(P.SCIX_TOOLS) <= set(by_name)
+    for (name, argument) in P.SCIX_ARGS:
+        assert argument in by_name[name]["inputSchema"]["properties"]
+    for name, omitted in P.SCIX_OMITTED_ARGS.items():
+        assert not set(omitted) & set(by_name[name]["inputSchema"]["properties"])
+    for tool in tools:
+        description = tool["description"]
+        assert "Web dashboard" not in description and "{" not in description
+    assert f"Waits up to {P.SCIX_SETTLE_S}s" in by_name["remote_exec"]["description"]
+    assert by_name["remote_exec"]["inputSchema"]["properties"]["background"]["default"] is False
+
+
+def test_conversation_info_and_errors_use_conversation_texts(hpc_home, tmp_path):
+    daemon, _, _, _, _, local = _make_app(hpc_home, tmp_path)
+    desktop = DesktopTransport(daemon, "test-secret", start_loop=False)
+    with TestClient(
+        desktop, base_url="http://127.0.0.1:8765",
+        headers={"x-hpcport-desktop": "test-secret", "x-hpcport-client": "info-session",
+                 **config.cwd_headers(str(local))},
+    ) as client:
+        sid = _mcp_init_legacy(client, "/mcp")
+        text = _mcp_call(client, "/mcp", sid, 2, "tools/call", {"name": "info", "arguments": {}})["result"]["content"][0]["text"]
+        assert "HPCPort in SciX for project `demo`" in text and "bare1" in text
+        assert "Web dashboard" not in text and "hpcport_submit" in text
+
+        client.headers.update(config.cwd_headers(str(tmp_path)))
+        unbound = _mcp_call(client, "/mcp", sid, 3, "tools/call", {"name": "jobs", "arguments": {}})["result"]
+        assert unbound["isError"] and "HPCPort management page" in unbound["content"][0]["text"]
+        assert "hpcport mcp" not in unbound["content"][0]["text"]

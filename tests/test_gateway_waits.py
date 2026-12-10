@@ -477,3 +477,28 @@ def test_wait_sync_stop_and_release_end_blocking_at_once(hpc_home, tmp_path):
     assert d.waits.wait_sync(wid3, 1500.0) is None
     assert time.monotonic() - started < 1.0
     d.gateway.stop("p1", op, by="user")
+
+
+def test_settling_calls_return_short_work_and_keep_long_work_in_the_background(hpc_home, tmp_path):
+    d, _, local_dir, _ = _setup_gateway(hpc_home, tmp_path)
+    d.settings.update_project("p1", {"gateway": {"max_background": 1}})
+    quick = d.gateway.exec("p1", "bare1", "echo QUICK", settle_s=5)
+    assert quick["status"] == "ended" and "QUICK" in quick["op"]["result"]["head"]
+
+    slow = d.gateway.exec("p1", "bare1", "sleep 30", settle_s=0.3)
+    assert slow["status"] == "running" and slow["waited"] == 0.3
+    assert slow["op"]["limit_s"] == 300 and slow["op"]["spec"]["settle"] is True
+    # It now holds the only background slot.
+    with pytest.raises(GatewayError) as exc:
+        d.gateway.exec("p1", "bare1", "sleep 30", background=True)
+    assert exc.value.code == "too_many_background"
+
+    # With no free slot a settling call runs as an ordinary foreground call.
+    fallback = d.gateway.exec("p1", "bare1", "echo FALLBACK", settle_s=0.3)
+    assert fallback["status"] == "ended" and fallback["op"]["limit_s"] == 120
+    assert "settle" not in fallback["op"]["spec"]
+    d.gateway.stop("p1", slow["op"]["id"], by="agent")
+
+    (local_dir / "small.txt").write_text("x")
+    moved = d.gateway.transfer("p1", "small.txt", "bare1:small.txt", settle_s=5)
+    assert moved["status"] == "ended" and moved["op"]["spec"]["settle"] is True

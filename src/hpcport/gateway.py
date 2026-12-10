@@ -446,18 +446,28 @@ class GatewayService:
             raise NeedsApproval(answer, why)
         return answer["approval"]
 
-    def _room(self, p) -> None:
-        """Raise unless another background op fits; must be called under self.lock.
+    def _background_count(self, p) -> int:
+        """Running ops holding a background slot; must be called under self.lock.
 
-        Foreground ops still inside their inline wait are exempt, but background ops
-        count even while their start-up call keeps them in `_inline`.
+        Foreground ops still inside their inline wait are exempt, but background and
+        settling ops count even while their start-up call keeps them in `_inline`.
         """
         rows = self.db.all("SELECT id, spec FROM ops WHERE project = ? AND state = 'running'",
                            (p.name,))
-        n = sum(1 for r in rows
-                if r["id"] not in self._inline or json.loads(r["spec"]).get("background"))
+        return sum(1 for r in rows if r["id"] not in self._inline
+                   or any(json.loads(r["spec"]).get(k) for k in ("background", "settle")))
+
+    def _room(self, p) -> None:
+        """Raise unless another background op fits; must be called under self.lock."""
+        n = self._background_count(p)
         if n >= p.max_background:
             raise GatewayError("too_many_background", n=n, max=p.max_background)
+
+    def _inline_wait(self, p, background: bool, settle_s: float | None) -> float:
+        if background:
+            return 0.0
+        wait = min(self.wait_s, p.gateway.wait_s)
+        return wait if settle_s is None else min(wait, settle_s)
 
     def _rsync(self, sources: list[str], dest: str, rsh: str | None, exclude=()) -> list[str]:
         argv = [shutil.which("rsync") or "rsync", "-a", "--partial"]
@@ -519,7 +529,11 @@ class GatewayService:
     # ------------------------------------------------------------------ exec
     def exec(self, project: str, cluster: str, command: str, cwd: str | None = None,
              upload=(), timeout_s: float | None = None, background: bool = False,
-             on_tick=None, *, approval_wait_s: float | None = None) -> dict:
+             on_tick=None, *, approval_wait_s: float | None = None,
+             settle_s: float | None = None) -> dict:
+        """Run a command. With `settle_s`, a foreground call waits that long and then
+        leaves the command running as a background op with the background time limit;
+        without a free background slot it runs as an ordinary foreground call."""
         p, cl, ex = self._cluster(project, cluster)
         if not command or not command.strip():
             raise GatewayError("empty_arg", arg="command")
@@ -585,9 +599,14 @@ class GatewayService:
             if err:
                 raise GatewayError("upload_failed", cluster=cluster,
                                    error=" ".join(err.split())[-500:])
+        settle = False
         with self.lock:
             if background:
                 self._room(p)
+            elif settle_s is not None and self._background_count(p) < p.max_background:
+                settle = args["settle"] = True
+                if timeout_s is None:
+                    limit = cl.exec_timeout_s
             op_id = self.db.insert(
                 "ops", project=project, kind="exec", cluster=cluster,
                 spec=json.dumps(args, ensure_ascii=False), limit_s=limit,
@@ -607,7 +626,7 @@ class GatewayService:
                 if not json.loads(r["result"] or "{}").get("truncated")
             ]
             self.on_change(project)
-        wait = 0.0 if background else min(self.wait_s, p.gateway.wait_s)
+        wait = self._inline_wait(p, background, settle_s if settle else None)
         script = self._start_script(project, cl, ex, d, wd, wd_mode, command, limit, wait, done)
         stop_hb = threading.Event()
         if wait > 0 and on_tick is not None:
@@ -850,7 +869,10 @@ class GatewayService:
 
     def transfer(self, project: str, src: str, dst: str, exclude=(),
                  timeout_s: float | None = None, background: bool = False,
-                 on_tick=None, *, approval_wait_s: float | None = None) -> dict:
+                 on_tick=None, *, approval_wait_s: float | None = None,
+                 settle_s: float | None = None) -> dict:
+        """Copy files. With `settle_s`, a foreground call waits only that long before
+        the transfer continues in the background."""
         p = self._project(project)
         if timeout_s is None:
             limit = TRANSFER_DEFAULT_S
@@ -907,10 +929,15 @@ class GatewayService:
                     pat = "/" + _ci_glob(prot)
                     eff_exclude = [pat, pat + "/**"] + eff_exclude
             legs = [self._rsync([a["spec"]], b["spec"], a["rsh"] or b["rsh"], eff_exclude)]
+        settle = not background and settle_s is not None
         with self.lock:
             if background:
                 self._room(p)
             spec = dict(args, src=a["text"], dst=b["text"], size=size)
+            if settle:
+                # A foreground transfer outlives its wait regardless of free slots; this one
+                # holds a slot from the start so later background requests see it.
+                spec["settle"] = True
             op_id = self.db.insert(
                 "ops", project=project, kind="transfer",
                 spec=json.dumps(spec, ensure_ascii=False), limit_s=limit,
@@ -923,7 +950,7 @@ class GatewayService:
             self.on_change(project)
         threading.Thread(target=self._transfer_thread, args=(op_id, job), daemon=True,
                          name="transfer-%d" % op_id).start()
-        wait = 0.0 if background else min(self.wait_s, p.gateway.wait_s)
+        wait = self._inline_wait(p, background, settle_s if settle else None)
         try:
             if wait > 0 and on_tick is not None:
                 t0_tr = time.monotonic()

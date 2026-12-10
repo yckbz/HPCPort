@@ -189,10 +189,6 @@ SUBMIT_PENDING = (
     "(approval #{approval}) on the HPCPort Web dashboard. Call `open_dashboard(tab=\"approvals\")` "
     "if the user has not opened it yet; jobs will submit automatically once approved."
 )
-SCIX_SUBMIT_PENDING = (
-    "Batch `{batch}` registered ({n} job(s){res_part}). The job card in this conversation "
-    "is waiting for user approval #{approval}. Submission continues automatically after approval."
-)
 SUBMIT_REFUSED_INLINE = "Submission for batch `{batch}` was rejected by the user.{comment}"
 SUBMIT_CANCELLED_INLINE = "Submission for batch `{batch}` was cancelled while waiting for approval.{comment}"
 SUBMIT_APPROVED_INLINE = "User approved submission (#{approval}); submitted batch `{batch}` on `{cluster}` ({n} job(s): {sent_part}{held_part})."
@@ -213,11 +209,6 @@ GATE_PENDING = (
     "Operation blocked pending user approval (approval #{approval}: {reasons}). "
     "Ask the user to approve it on the HPCPort Web dashboard (you may call `open_dashboard`), "
     "then retry the exact same tool call once approved."
-)
-SCIX_GATE_PENDING = (
-    "Operation paused for approval #{approval}: {reasons}. "
-    "The user can review it on the job card in this conversation. "
-    "Wait for the decision before retrying the exact request."
 )
 GATE_REFUSED = "Operation denied by the user (approval #{approval}: {reasons}).{comment}"
 
@@ -337,4 +328,116 @@ ERRORS = {
     "batch_cluster_mismatch": "Batch `{batch}` already belongs to cluster `{existing}` and cannot mix jobs from `{cluster}`; use a different batch label.",
     "cluster_busy": "Cannot detach `{cluster}` from `{project}` or change its remote root while active jobs or background operations are running.",
     "preset_busy": "Cannot change {fields} of server preset `{cluster}` while it has active jobs or background operations.",
+}
+
+# === 5. SciX conversation texts
+# The SciX plugin exposes the tools as `hpcport_<name>`, approves requests on job cards in
+# the conversation, and wakes the conversation when tracked work ends. Text it reads differs
+# from the texts above only where those describe another client's behaviour.
+
+# Seconds a SciX `remote_exec`/`transfer` call waits before the work continues in the background.
+SCIX_SETTLE_S = 20
+
+SCIX_SERVER_INSTRUCTIONS = """\
+You are using HPCPort in SciX for project `{project}`{local_part}. Its tools are named `hpcport_<tool>`; some messages name them without the prefix.
+
+## Compute servers
+{clusters}
+## Operating rules
+- Reach the compute servers only through HPCPort tools. Do not run `ssh`, `scp`, or `rsync` from a local shell.
+- Stay inside each server's project directories: the remote root plus the extra directories listed above. Write only to the remote root and read-write directories; read-only directories may be read and used as transfer sources.
+- On Slurm clusters, run batch workloads with `hpcport_submit`; never run `sbatch`, `srun`, or `salloc` through `hpcport_remote_exec`, and keep login-node commands light.
+- `hpcport_remote_exec` and `hpcport_transfer` usually return within {settle_s}s; work still running then continues in the background.
+- This conversation is woken when a submission, background operation, or wait started here ends or needs attention, and when the user decides a pending approval. Do not poll for these; if nothing else is left to do, end your turn.
+- The user approves or rejects requests on the call's card in this conversation or on the HPCPort management page. Never call HPCPort's internal HTTP API or try to approve a request yourself.
+- When you learn a durable server rule or environment note (modules, conda env, GPU quirks, queue conventions) missing from a preset, propose it with `hpcport_propose_preset`.
+"""
+
+SCIX_SERVER_INSTRUCTIONS_UNBOUND = """\
+This conversation's folder `{cwd}` is not inside an HPCPort project, so HPCPort cannot run commands here yet. The user can bind the folder to a project and attach a compute server on the Settings tab of the HPCPort management page; `hpcport_open_dashboard(tab="settings")` opens it.
+"""
+
+# Tool descriptions; tools not listed keep their MCP description.
+SCIX_TOOLS = {
+    "info": """\
+Return this project's compute servers (Slurm clusters and bare SSH servers), remote roots and extra directories, allowed partitions, limits, usage guides, budget status, and the rules for using them.
+Call it before the first remote command or submission in a conversation. Never reach these servers with local `ssh`, `scp`, or `rsync`.""",
+    "remote_exec": """\
+Run a shell command on a compute server inside one of the project's directories (remote root by default).
+
+- Runs in a login shell inside `cwd` (pipes, heredocs, `module load`, `conda activate` work). `upload` first copies files from the project's local directory to `cwd`.
+- Waits up to {settle_s}s and returns the output. A command still running then continues in the background as `op:<id>` until it ends or reaches `timeout_s`, and this conversation is woken when it ends. `background=true` returns at once.
+- If all of the project's background slots are busy, the call waits for the command as a plain foreground call instead, which is stopped after at most 120s unless `timeout_s` is set.
+- On Slurm clusters, `sbatch`/`srun`/`salloc` are refused (use `hpcport_submit`). Risky commands (deleting outside writable project directories, editing dotfiles or `~/.ssh`, `crontab`, `scancel`, nested `ssh`, `pkill`) pause until the user decides on this call's card.""",
+    "transfer": """\
+Copy files or directories with `rsync -a --partial` between the project's local directory and a server, or between two servers (relayed through this machine).
+
+- Remote endpoints use `<server>:<path>` (relative paths start at the remote root; `<server>:` is the remote root; absolute paths may point into extra directories, read-only ones only as a source). Local endpoints must lie inside the project's local directory.
+- Waits up to {settle_s}s. A transfer still running then continues in the background as `op:<id>`, and this conversation is woken when it ends. `background=true` returns at once.
+- Repeating the same call resumes an interrupted transfer.
+- Transfers over the project's size limit pause until the user decides on this call's card.""",
+    "submit": """\
+Submit existing Slurm job scripts on a Slurm cluster and register them under a batch. Returns at once.
+
+- `workdir` is a directory inside the remote root or a read-write extra directory. The scripts must already exist there and declare `#SBATCH` directives, including `-t` and CPU/GPU counts so HPCPort can check them against the budget.
+- `batch` is optional: omit it to auto-assign `b001`, `b002`, ...; reuse a label to add jobs to that batch.
+- Jobs beyond the project's `max_jobs` limit are held and submitted automatically as slots free up.
+- If approval is required (no standing budget, unknown resources, or over a limit), the user decides on this call's card; approved jobs are submitted automatically.
+- Unless a `hpcport_wait_for` covers the batch, this conversation is woken when the batch ends (also after a rejection), when its server cannot be reached, or when its failure rate exceeds the project's threshold.""",
+    "jobs": """\
+Inspect registered Slurm batches, individual jobs, unregistered jobs, and background operations (`op:<id>`) for this project, including the output of an ended command.
+Work started in this conversation wakes it when it ends, so use this for details rather than repeated progress checks.""",
+    "wait_for": """\
+Register a background wait on Slurm batches (`b001`, ...) and/or background operations (`op:12`, ...). Returns at once; this conversation is woken once when the condition is met or `timeout_h` passes.
+
+- Groups by priority: `2` triggers when any item in the group ends; `1` (default) when every item ends; `0` never triggers alone but is listed when the wait fires.
+- The wait takes over the individual wake-ups of its items in this conversation: use it when several items should produce one wake-up.
+- Set `fail_frac` to also wake early when a batch's failure rate exceeds it.""",
+    "open_dashboard": """\
+Open the HPCPort management page in SciX (tabs: approvals, jobs, audit, settings) if the user is viewing this conversation, for example so they can bind the project folder, attach a server, or review a preset proposal.
+Requests from this conversation's own calls are decided on their cards and do not need it.""",
+    "propose_preset": """\
+Propose a field-level patch to a shared compute server preset (for example adding usage notes to `guide`, updating partitions, or adjusting `exec_timeout_s`).
+The user reviews the diff on the HPCPort management page; it takes effect only after approval. This conversation is not notified of the decision.""",
+}
+
+# Parameter descriptions that differ in SciX, by tool and parameter.
+SCIX_ARGS = {
+    ("remote_exec", "timeout_s"): (
+        "Time limit in seconds, up to the server's `exec_timeout_s`, which is the default "
+        "(120 when the call runs in the foreground because no background slot is free)."
+    ),
+    ("wait_for", "fail_frac"): "Failure-rate threshold (0 to 1) that also wakes this conversation; default 1 (off).",
+}
+# Parameters the SciX tools do not take: their calls never block.
+SCIX_OMITTED_ARGS = {"submit": ("wait_s",), "wait_for": ("wait_s",)}
+
+SCIX_SUBMIT_PENDING = (
+    "Batch `{batch}` registered ({n} job(s){res_part}) and waits for user approval #{approval} "
+    "on this call's card. Approved jobs are submitted automatically, and this conversation is "
+    "woken when the batch ends (also after a rejection)."
+)
+SCIX_GATE_PENDING = (
+    "Paused for user approval #{approval}: {reasons}. The user decides on this call's card, and "
+    "this conversation is notified of the decision. If approved, repeat the exact same call once to run it."
+)
+SCIX_OP_RUNNING = "This conversation is woken when it ends. To stop it, call `hpcport_remote_stop(id={id})`."
+SCIX_WAIT_REGISTERED = (
+    "Registered wait #{wait_id}. This conversation is woken once when it resolves; "
+    "its items no longer wake it individually."
+)
+SCIX_PROPOSE_OK = (
+    "Proposed preset update for `{cluster}` (proposal #{id}, approval #{approval}): {fields}. "
+    "The user reviews it on the HPCPort management page; this conversation is not notified of the decision."
+)
+
+# Wake-up texts for work tracked by a SciX conversation.
+SCIX_APPROVAL_DECIDED = "Approval #{approval} is {state}.{retry}"
+SCIX_APPROVAL_RETRY = " Repeat the exact same call once to run it."
+SCIX_OP_ENDED = "Operation `op:{id}` ({kind}) {status}; exit code {rc}. Details: `hpcport_jobs(id=\"op:{id}\")`."
+
+SCIX_ERRORS = {
+    "unknown_project": "Unknown project `{project}`. The user can register projects on the Settings tab of the HPCPort management page (`hpcport_open_dashboard(tab=\"settings\")`).",
+    "unbound_project": "This conversation's folder is not inside an HPCPort project. The user can bind it on the Settings tab of the HPCPort management page (`hpcport_open_dashboard(tab=\"settings\")`).",
+    "unbound_cwd": "Folder `{cwd}` is not inside an HPCPort project. The user can bind it on the Settings tab of the HPCPort management page (`hpcport_open_dashboard(tab=\"settings\")`).",
 }

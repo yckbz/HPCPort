@@ -75,8 +75,10 @@ def cluster_line(cl) -> str:
     return line
 
 
-def server_instructions(project, cwd: str | None = None) -> str:
+def server_instructions(project, cwd: str | None = None, *, conversation: bool = False) -> str:
     if project is None:
+        if conversation:
+            return P.SCIX_SERVER_INSTRUCTIONS_UNBOUND.format(cwd=cwd or "")
         if cwd:
             return P.SERVER_INSTRUCTIONS_UNBOUND_CWD.format(cwd=cwd)
         return P.SERVER_INSTRUCTIONS_UNBOUND
@@ -85,13 +87,19 @@ def server_instructions(project, cwd: str | None = None) -> str:
         "\n".join(cluster_line(c) for c in project.clusters.values())
         if project.clusters else P.NO_CLUSTERS
     )
+    if conversation:
+        return P.SCIX_SERVER_INSTRUCTIONS.format(
+            project=project.name, local_part=local_part, clusters=clusters,
+            settle_s=P.SCIX_SETTLE_S,
+        )
     return P.SERVER_INSTRUCTIONS.format(
         project=project.name, local_part=local_part, clusters=clusters
     )
 
 
-def error(exc) -> str:
-    tmpl = P.ERRORS.get(getattr(exc, "code", ""), None)
+def error(exc, *, conversation: bool = False) -> str:
+    code = getattr(exc, "code", "")
+    tmpl = (P.SCIX_ERRORS.get(code) if conversation else None) or P.ERRORS.get(code, None)
     if tmpl is None:
         return str(exc)
     params = dict(getattr(exc, "params", {}))
@@ -268,7 +276,7 @@ def cancel_ok(r: dict) -> str:
     return "Cancel result: " + ("; ".join(parts) or "nothing active to cancel")
 
 
-def gateway_ok(r: dict) -> str:
+def gateway_ok(r: dict, *, conversation: bool = False) -> str:
     op = r["op"]
     st = r["status"]
     if st in ("background", "running"):
@@ -276,8 +284,9 @@ def gateway_ok(r: dict) -> str:
         lines = ["Started background %s `op:%d` on `%s`%s." % (op["kind"], op["id"], op["cluster"], extra)]
         if op.get("log"):
             lines.append("Remote log: `%s`" % op["log"])
-        lines.append("Check with `jobs(id=\"op:%d\")`, wait with `wait_for`, or stop with `remote_stop(%d)`."
-                     % (op["id"], op["id"]))
+        follow = P.SCIX_OP_RUNNING if conversation else (
+            "Check with `jobs(id=\"op:{id}\")`, wait with `wait_for`, or stop with `remote_stop({id})`.")
+        lines.append(follow.format(id=op["id"]))
         return "\n".join(lines)
     if st == "unknown":
         return ("Command `op:%d` on `%s` lost connection while starting; check `jobs(id=\"op:%d\")`."
@@ -359,12 +368,12 @@ def wait_still_running(wait_id: int, waited: float, progress: str) -> str:
     return P.WAIT_STILL_RUNNING.format(wait_id=wait_id, waited=waited, progress=progress)
 
 
-def propose_ok(r: dict) -> str:
+def propose_ok(r: dict, *, conversation: bool = False) -> str:
     fields = ", ".join(
         "%s (%s -> %s)%s" % (f["name"], f["old"], f["new"], " [SAFETY]" if f["safety"] else "")
         for f in r["fields"]
     )
-    return P.PROPOSE_OK.format(
+    return (P.SCIX_PROPOSE_OK if conversation else P.PROPOSE_OK).format(
         cluster=r["cluster"], id=r["id"], approval=r["approval"], fields=fields
     )
 
