@@ -9,10 +9,13 @@ const execute = promisify(execFile);
 const packageDir = fileURLToPath(new URL("./", import.meta.url));
 const protocol = 6;
 const healthTimeoutMs = 1200;
+const staleRecheckMs = 60000;
 const launchTimeoutMs = 15000;
 const stopTimeoutMs = 15000;
 // A launched service that exits at once may have lost to a concurrent launch; wait briefly for that one.
 const exitGraceMs = 2000;
+// A service started without build.json records no build.
+const sameBuild = (running, expected) => (running ?? null) === (expected ?? null);
 const inheritedVariables = [
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
   "TERM", "TZ", "SSH_AUTH_SOCK",
@@ -67,12 +70,22 @@ export class Engine {
     return JSON.parse(result.stdout);
   }
 
-  // Reuse the connected service until a request finds it gone.
+  // The bundle identity written by build.py. A running service from another bundle is replaced.
+  build() {
+    this.buildRead ??= readFile(join(this.packageRoot, "build.json"), "utf8").then(
+      text => JSON.parse(text).build,
+      error => { if (error.code === "ENOENT") return undefined; throw error; });
+    return this.buildRead;
+  }
+
+  // Reuse the connected service until a request finds it gone. A service from another bundle
+  // that could not be replaced yet is used for a while, then replacement is tried again.
   endpoint() {
-    if (this.current) return Promise.resolve(this.current.endpoint);
-    this.connecting ??= this.connect().then(endpoint => {
-      this.current = { endpoint };
-      return endpoint;
+    const current = this.current;
+    if (current && !(current.stale && Date.now() >= current.recheck)) return Promise.resolve(current.endpoint);
+    this.connecting ??= this.connect().then(result => {
+      this.current = { ...result, recheck: Date.now() + staleRecheckMs };
+      return result.endpoint;
     }).finally(() => { this.connecting = undefined; });
     return this.connecting;
   }
@@ -117,11 +130,12 @@ export class Engine {
   async launch() {
     if (!(await this.initialized())) throw new Error("Open the HPCPort workbench and choose how to set up its data.");
     const { python, env } = await this.python();
+    const build = await this.build();
     await mkdir(join(this.data, "run"), { mode: 0o700, recursive: true });
     const log = await open(join(this.data, "run", "scix.log"), "a", 0o600);
     const launched = { error: undefined, exitedAt: undefined };
     try {
-      const child = spawn(python, this.args("serve"), {
+      const child = spawn(python, [...this.args("serve"), ...(build ? ["--build", build] : [])], {
         env, cwd: this.packageRoot, detached: true, stdio: ["ignore", log.fd, log.fd],
       });
       child.once("error", error => { launched.error = error; });
@@ -134,6 +148,7 @@ export class Engine {
   }
 
   async connect() {
+    const build = await this.build();
     let expires = Date.now() + launchTimeoutMs;
     let launched;
     const start = async () => {
@@ -147,9 +162,11 @@ export class Engine {
       const running = await this.existing();
       if (running?.ready) {
         const { endpoint } = running;
-        if (endpoint.protocol === protocol) return endpoint;
+        if (endpoint.protocol === protocol && sameBuild(endpoint.build, build)) return { endpoint };
         if (!launched) {
-          await this.replaceEngine(endpoint);
+          // A service of the same protocol keeps serving while it cannot be replaced yet.
+          const compatible = endpoint.protocol === protocol;
+          if (!(await this.replaceEngine(endpoint, compatible))) return { endpoint, stale: true };
           await start();
         }
       } else if (!running && !launched) {
@@ -167,11 +184,14 @@ export class Engine {
     }
   }
 
-  async replaceEngine(endpoint) {
+  // Stops a service from another bundle. Returns false instead when file transfers are
+  // running and the caller can keep using the service.
+  async replaceEngine(endpoint, deferrable = false) {
     const response = await this.fetch(endpoint, "/api/ops?all=1");
     if (!response.ok) throw new Error("Cannot verify that the HPCPort plugin service is ready to update.");
     const { ops } = await response.json();
     if (ops.some(op => op.kind === "transfer" && op.state === "running")) {
+      if (deferrable) return false;
       throw new Error("HPCPort will finish updating after the running file transfers end.");
     }
     const { stdout: listener } = await execute("/usr/sbin/lsof", [
@@ -201,7 +221,7 @@ export class Engine {
     };
     const expires = Date.now() + stopTimeoutMs;
     while (Date.now() < expires) {
-      if (!alive()) return;
+      if (!alive()) return true;
       await delay(150, undefined, { signal: this.signal });
     }
     throw new Error("The previous HPCPort plugin service is still stopping.");

@@ -516,7 +516,7 @@ class DesktopTransport:
                                    query_string=b"", headers=headers.raw), receive, send)
 
 
-def serve(home: Path):
+def serve(home: Path, build: str | None = None):
     if not (home / ".scix-initialized").is_file():
         raise RuntimeError("HPCPort desktop storage is not initialized.")
     os.environ["HPCPORT_HOME"] = str(home)
@@ -532,7 +532,10 @@ def serve(home: Path):
         daemon.global_cfg = dataclasses.replace(daemon.global_cfg, port=port)
         transport = DesktopTransport(daemon, token)
         ready = config.run_dir() / "scix.json"
-        _write_atomic(ready, json.dumps({"port": port, "token": token, "protocol": 6}), 0o600)
+        record = {"port": port, "token": token, "protocol": 6}
+        if build is not None:
+            record["build"] = build
+        _write_atomic(ready, json.dumps(record), 0o600)
         try:
             uvicorn.Server(uvicorn.Config(
                 transport, log_level="warning", access_log=False, timeout_graceful_shutdown=3,
@@ -547,10 +550,12 @@ def main():
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--source", type=Path, default=Path.home() / ".hpcport")
     parser.add_argument("--import-existing", action="store_true")
+    # The plugin bundle this service was started from; the plugin replaces a service from another.
+    parser.add_argument("--build")
     args = parser.parse_args()
     try:
         if args.action == "serve":
-            serve(args.data)
+            serve(args.data, args.build)
             return
         if args.action == "initialize":
             initialize_data(args.data, args.source, args.import_existing)

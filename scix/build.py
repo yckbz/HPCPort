@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -57,6 +58,28 @@ def _normalize_tarinfo(info: tarfile.TarInfo) -> tarfile.TarInfo:
     info.uname = ""
     info.gname = ""
     return info
+
+
+BUILD_FILE = "build.json"
+
+
+def bundle_id(bundle: Path) -> str:
+    """Identify a bundle by its files' paths and contents, excluding the identity file itself."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in bundle.rglob("*") if p.is_file()):
+        rel = path.relative_to(bundle).as_posix()
+        if rel == BUILD_FILE:
+            continue
+        digest.update(rel.encode("utf-8") + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()[:32]
+
+
+def write_build_id(bundle: Path) -> str:
+    """Record the bundle identity. The plugin replaces a running service started from another bundle."""
+    build = bundle_id(bundle)
+    (bundle / BUILD_FILE).write_text(json.dumps({"build": build}) + "\n", encoding="utf-8")
+    return build
 
 
 def write_archive(bundle: Path, output: Path, fmt: str) -> None:
@@ -136,6 +159,7 @@ print('export const toolDefinitions = ' + json.dumps([
         if len(definitions) != 10 or not all("inputSchema" in tool for tool in definitions):
             raise RuntimeError("Failed to generate all ten MCP tool schemas")
         (bundle / "tools.generated.js").write_text(generated, encoding="utf-8")
+        write_build_id(bundle)
         write_archive(bundle, output, fmt)
         print(output)
 

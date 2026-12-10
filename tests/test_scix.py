@@ -421,3 +421,22 @@ def test_build_write_archive_produces_matching_zip_and_npm_tgz(tmp_path):
     assert stat.S_IMODE(zip_out.stat().st_mode) == 0o644
     assert stat.S_IMODE(tgz_out.stat().st_mode) == 0o644
     assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["bundle.tgz", "bundle.zip"]
+
+
+def test_build_id_follows_bundle_contents_and_is_written_to_the_bundle(tmp_path):
+    build = _load_scix_build()
+    bundle = tmp_path / "bundle"
+    (bundle / "python").mkdir(parents=True)
+    (bundle / "host.js").write_text("export {};\n", encoding="utf-8")
+    (bundle / "python" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    first = build.write_build_id(bundle)
+    assert json.loads((bundle / build.BUILD_FILE).read_text(encoding="utf-8")) == {"build": first}
+    # The identity file does not take part in the identity it records.
+    assert build.bundle_id(bundle) == first
+
+    (bundle / "python" / "mod.py").write_text("VALUE = 2\n", encoding="utf-8")
+    changed = build.bundle_id(bundle)
+    assert changed != first
+    (bundle / "python" / "mod.py").rename(bundle / "python" / "other.py")
+    assert build.bundle_id(bundle) not in (first, changed)
