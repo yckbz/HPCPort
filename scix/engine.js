@@ -8,6 +8,8 @@ import { promisify } from "node:util";
 const execute = promisify(execFile);
 const packageDir = fileURLToPath(new URL("./", import.meta.url));
 const protocol = 6;
+const healthTimeoutMs = 1200;
+const launchTimeoutMs = 15000;
 const inheritedVariables = [
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
   "TERM", "TZ", "SSH_AUTH_SOCK",
@@ -62,9 +64,18 @@ export class Engine {
     return JSON.parse(result.stdout);
   }
 
+  // Reuse the connected service until a request finds it gone.
   endpoint() {
-    this.connecting ??= this.connect().finally(() => { this.connecting = undefined; });
+    if (this.current) return Promise.resolve(this.current.endpoint);
+    this.connecting ??= this.connect().then(endpoint => {
+      this.current = { endpoint };
+      return endpoint;
+    }).finally(() => { this.connecting = undefined; });
     return this.connecting;
+  }
+
+  forget(endpoint) {
+    if (this.current?.endpoint === endpoint) this.current = undefined;
   }
 
   async initialized() {
@@ -77,46 +88,76 @@ export class Engine {
     }
   }
 
+  // Returns undefined when no service answers, { endpoint, ready: false } while the recorded
+  // service is too busy to answer its health check, and { endpoint, ready: true } otherwise.
   async existing() {
-    const path = join(this.data, "run", "scix.json");
+    let endpoint;
     try {
-      const endpoint = JSON.parse(await readFile(path, "utf8"));
-      const response = await this.fetch(endpoint, "/api/health", {
-        signal: AbortSignal.timeout(1200),
-      });
-      if (response.ok) return endpoint;
+      endpoint = JSON.parse(await readFile(join(this.data, "run", "scix.json"), "utf8"));
     } catch (error) {
-      if (error.code && error.code !== "ENOENT") throw error;
+      if (error.code === "ENOENT" || error instanceof SyntaxError) return undefined;
+      throw error;
+    }
+    try {
+      const response = await this.fetch(endpoint, "/api/health", {
+        signal: AbortSignal.timeout(healthTimeoutMs),
+      });
+      await response.body?.cancel();
+      return response.ok ? { endpoint, ready: true } : undefined;
+    } catch (error) {
+      this.signal.throwIfAborted();
+      // A service that is starting or busy accepts the connection but answers late.
+      return error.name === "TimeoutError" ? { endpoint, ready: false } : undefined;
     }
   }
 
-  async connect() {
-    const running = await this.existing();
-    if (running?.protocol === protocol) return running;
-    if (running) await this.replaceEngine(running);
+  async launch() {
     if (!(await this.initialized())) throw new Error("Open the HPCPort workbench and choose how to set up its data.");
     const { python, env } = await this.python();
     await mkdir(join(this.data, "run"), { mode: 0o700, recursive: true });
     const log = await open(join(this.data, "run", "scix.log"), "a", 0o600);
-    let spawnError;
+    const launched = { error: undefined };
     try {
       const child = spawn(python, this.args("serve"), {
         env, cwd: this.packageRoot, detached: true, stdio: ["ignore", log.fd, log.fd],
       });
-      child.once("error", error => { spawnError = error; });
+      child.once("error", error => { launched.error = error; });
       child.unref();
     } finally {
       await log.close();
     }
-    const expires = Date.now() + 15000;
-    while (Date.now() < expires) {
+    return launched;
+  }
+
+  async connect() {
+    let expires = Date.now() + launchTimeoutMs;
+    let launched;
+    const start = async () => {
+      launched = await this.launch();
+      // Replacing the previous service and resolving Python do not use up the start-up time.
+      expires = Math.max(expires, Date.now() + launchTimeoutMs);
+    };
+    for (;;) {
       this.signal.throwIfAborted();
-      if (spawnError) throw new Error("Unable to launch the bundled HPCPort service.");
-      const endpoint = await this.existing();
-      if (endpoint?.protocol === protocol) return endpoint;
+      if (launched?.error) throw new Error("Unable to launch the bundled HPCPort service.");
+      const running = await this.existing();
+      if (running?.ready) {
+        const { endpoint } = running;
+        if (endpoint.protocol === protocol) return endpoint;
+        if (!launched) {
+          await this.replaceEngine(endpoint);
+          await start();
+        }
+      } else if (!running && !launched) {
+        await start();
+      }
+      if (Date.now() >= expires) {
+        throw new Error(running && !running.ready
+          ? "The HPCPort service is still starting. Try again shortly."
+          : "The bundled HPCPort service did not become ready.");
+      }
       await delay(150, undefined, { signal: this.signal });
     }
-    throw new Error("The bundled HPCPort service did not become ready.");
   }
 
   async replaceEngine(endpoint) {
@@ -137,6 +178,7 @@ export class Engine {
     if (!command.includes(` -m hpcport.scix serve --data ${this.data} --source `)) {
       throw new Error("The listener is outside this HPCPort plugin data directory.");
     }
+    this.forget(endpoint);
     process.kill(pid, "SIGTERM");
     const expires = Date.now() + 8000;
     while (Date.now() < expires) {
@@ -158,13 +200,35 @@ export class Engine {
     });
   }
 
+  // Sends a request to the connected service. When the service is gone (connection refused)
+  // or another service now holds its port (401), it reconnects and sends the request once more:
+  // in both cases the first request was not processed.
+  async exchange(path, options = {}) {
+    for (let retry = true; ; retry = false) {
+      const endpoint = await this.endpoint();
+      let response;
+      try {
+        response = await this.fetch(endpoint, path, options);
+      } catch (error) {
+        if (error.name !== "AbortError" && error.name !== "TimeoutError") this.forget(endpoint);
+        if (retry && error.cause?.code === "ECONNREFUSED") continue;
+        throw error;
+      }
+      if (response.status === 401 && retry) {
+        await response.body?.cancel();
+        this.forget(endpoint);
+        continue;
+      }
+      return { endpoint, response };
+    }
+  }
+
   async request(path, options) {
-    return this.fetch(await this.endpoint(), path, options);
+    return (await this.exchange(path, options)).response;
   }
 
   async rpc(method, params, { cwd, owner, callId, signal } = {}) {
-    const endpoint = await this.endpoint();
-    const transport = await this.fetch(endpoint, "/mcp", {
+    const { endpoint, response: transport } = await this.exchange("/mcp", {
       method: "POST", signal,
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
       body: JSON.stringify({
