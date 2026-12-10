@@ -170,7 +170,7 @@ export class Engine {
       body: JSON.stringify({
         jsonrpc: "2.0", id: 1, method: "initialize", params: {
           protocolVersion: "2025-11-25", capabilities: {},
-          clientInfo: { name: "HPCPort SciX", version: "0.4.0" },
+          clientInfo: { name: "HPCPort SciX", version: "0.5.0" },
         },
       }),
     });

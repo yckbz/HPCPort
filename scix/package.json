@@ -1,6 +1,6 @@
 {
   "name": "@yckbz/hpcport-scix",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "displayName": "HPCPort",
   "description": "Manage Slurm and SSH compute from SciX projects, with approvals and background job updates.",
