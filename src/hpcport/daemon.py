@@ -68,6 +68,7 @@ class Daemon:
         # SSE subscribers (asyncio.Queue per connected Web UI tab)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sse_subs: set[asyncio.Queue] = set()
+        self.dashboard_revisions: dict[str, int] = {}
         self._last_auto_open = 0.0
 
         # Services
@@ -396,6 +397,8 @@ class Daemon:
         self._sse_subs.discard(q)
 
     def broadcast(self, event: str, data: dict) -> None:
+        with self.lock:
+            self.dashboard_revisions[event] = self.dashboard_revisions.get(event, 0) + 1
         loop = self._loop
         if loop is None or not loop.is_running() or not self._sse_subs:
             return

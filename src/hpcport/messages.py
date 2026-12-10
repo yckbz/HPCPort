@@ -154,7 +154,7 @@ def submit_approval_summary(project: str, sub: dict, why: list[dict]) -> str:
     )
 
 
-def submit_ok(r: dict) -> str:
+def submit_ok(r: dict, *, conversation: bool = False) -> str:
     res_bits = []
     if r.get("core_hours") is not None:
         res_bits.append("%s core-h" % fmt_qty(r["core_hours"]))
@@ -169,7 +169,8 @@ def submit_ok(r: dict) -> str:
         c = (" Reason: " + r["refuse_comment"]) if r.get("refuse_comment") else ""
         return P.SUBMIT_REFUSED_INLINE.format(batch=r["batch"], comment=c)
     if r.get("approval") is not None:
-        return P.SUBMIT_PENDING.format(
+        template = P.SCIX_SUBMIT_PENDING if conversation else P.SUBMIT_PENDING
+        return template.format(
             batch=r["batch"], n=r["n"], res_part=res_part, approval=r["approval"]
         )
     sent_part = "%d sent (%s)" % (r["n_sent"], ", ".join(r["ids"])) if r["n_sent"] else "0 sent"
@@ -314,11 +315,12 @@ def gateway_ok(r: dict) -> str:
     return "\n".join(lines)
 
 
-def gate_result(exc) -> str:
+def gate_result(exc, *, conversation: bool = False) -> str:
     reasons = why_text(exc.why, P.GATE_WHY)
     ans = exc.answer
     if ans.get("pending"):
-        return P.GATE_PENDING.format(approval=ans["approval"], reasons=reasons)
+        template = P.SCIX_GATE_PENDING if conversation else P.GATE_PENDING
+        return template.format(approval=ans["approval"], reasons=reasons)
     c = (" Comment: " + ans["comment"]) if ans.get("comment") else ""
     return P.GATE_REFUSED.format(approval=ans["approval"], reasons=reasons, comment=c)
 

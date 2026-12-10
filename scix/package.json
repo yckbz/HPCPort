@@ -1,0 +1,30 @@
+{
+  "name": "@yckbz/hpcport-scix",
+  "version": "0.4.0",
+  "type": "module",
+  "displayName": "HPCPort",
+  "description": "Manage Slurm and SSH compute from SciX projects, with approvals and background job updates.",
+  "author": "yckbz",
+  "license": "MIT",
+  "exports": {
+    "./host": "./host.js",
+    "./client": "./client.js"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "dsh": {
+    "bundle": { "patch": "cordis.patch.yml", "platforms": ["darwin"] },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-tool",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-workspace-controller"
+      ]
+    }
+  }
+}

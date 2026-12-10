@@ -1,0 +1,11 @@
+# HPCPort for SciX
+
+The HPCPort sidebar entry returns to the current local project conversation. When no project conversation is open, it offers configured projects with an attached compute server. Tools named `hpcport_*` use the selected conversation's working directory. Submission, remote command, transfer and wait cards stay in the conversation and show status, approval review and available logs. The separate HPCPort management entry contains the full approvals, jobs, audit and configuration workbench.
+
+When management is opened from a conversation, the leading Back button returns to that same conversation. The management project filter is independent of the return destination. Settings offers a direct conversation action for a project with a local directory and an attached server.
+
+The desktop plugin uses SciX's managed Python and its own local HPCPort service. Existing projects, server configurations and SQLite history can be copied at first setup, or you can start with an empty workbench. An import requires the source workbench to have no active jobs, operations, approvals or waits. The copy uses SQLite's online backup API and does not take over the source daemon. SSH uses the operating system's configured SSH client.
+
+Slurm batches, background SSH operations, transfers and waits update their original cards. Tracking continues while SciX is closed. When an outcome still needs attention, a SciX Host notification resumes the authorized originating conversation, including after a restart. Results already received in the conversation are recorded and skipped. The Agent follows the original user's instructions when deciding how to proceed.
+
+Build with `python3 scix/build.py --python /path/to/scix/python3`. Install the resulting ZIP with SciX's local plugin installer. The bundle targets macOS and must be built on the target architecture for the managed Python ABI.

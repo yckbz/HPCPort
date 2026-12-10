@@ -439,10 +439,11 @@ class GatewayService:
         return full
 
     def _ask(self, project: str, tool: str, args: dict, why: list[dict],
-             wait_s: float | None = None, on_tick=None) -> None:
+             wait_s: float | None = None, on_tick=None) -> int:
         answer = self.permissions.ask(project, tool, args, why=why, wait_s=wait_s, on_tick=on_tick)
         if not answer["allow"]:
             raise NeedsApproval(answer, why)
+        return answer["approval"]
 
     def _room(self, p) -> None:
         """Raise unless another background op fits; must be called under self.lock.
@@ -517,7 +518,7 @@ class GatewayService:
     # ------------------------------------------------------------------ exec
     def exec(self, project: str, cluster: str, command: str, cwd: str | None = None,
              upload=(), timeout_s: float | None = None, background: bool = False,
-             on_tick=None) -> dict:
+             on_tick=None, *, approval_wait_s: float | None = None) -> dict:
         p, cl, ex = self._cluster(project, cluster)
         if not command or not command.strip():
             raise GatewayError("empty_arg", arg="command")
@@ -557,9 +558,13 @@ class GatewayService:
             with self.lock:
                 self._room(p)
         if found:
-            self._ask(project, "remote_exec", args,
-                      [{"code": f.rule, "what": f.what} for f in found],
-                      wait_s=min(self.permissions.wait_s, p.gateway.wait_s), on_tick=on_tick)
+            approval = self._ask(
+                project, "remote_exec", args, [{"code": f.rule, "what": f.what} for f in found],
+                wait_s=min(self.permissions.wait_s, p.gateway.wait_s, approval_wait_s)
+                if approval_wait_s is not None else min(self.permissions.wait_s, p.gateway.wait_s),
+                on_tick=on_tick,
+            )
+            args["approval_id"] = approval
         if files:
             if cwd and not SAFE_PATH.match(cwd):
                 raise GatewayError("bad_path", path=cwd)
@@ -841,7 +846,7 @@ class GatewayService:
 
     def transfer(self, project: str, src: str, dst: str, exclude=(),
                  timeout_s: float | None = None, background: bool = False,
-                 on_tick=None) -> dict:
+                 on_tick=None, *, approval_wait_s: float | None = None) -> dict:
         p = self._project(project)
         if timeout_s is None:
             limit = TRANSFER_DEFAULT_S
@@ -869,11 +874,14 @@ class GatewayService:
         args = dict(src=src, dst=dst, exclude=exclude, timeout_s=timeout_s,
                     background=bool(background))
         if size > p.transfer_max_gb * 1024 ** 3:
-            self._ask(
+            approval = self._ask(
                 project, "transfer", args,
                 [{"code": "size", "size": size / 1024 ** 3, "limit": p.transfer_max_gb}],
-                wait_s=min(self.permissions.wait_s, p.gateway.wait_s), on_tick=on_tick,
+                wait_s=min(self.permissions.wait_s, p.gateway.wait_s, approval_wait_s)
+                if approval_wait_s is not None else min(self.permissions.wait_s, p.gateway.wait_s),
+                on_tick=on_tick,
             )
+            args["approval_id"] = approval
         cleanup = None
         stage_dir: Path | None = None
         stage_lock: threading.Lock | None = None

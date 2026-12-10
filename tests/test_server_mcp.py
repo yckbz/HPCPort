@@ -600,7 +600,7 @@ def test_cli_blocks_agent_env(hpc_home):
         [sys.executable, "-m", "hpcport.cli", "approvals"],
         env={"PATH": "/usr/bin:/bin", "PYTHONPATH": "src", "HPCPORT_AGENT": "1",
              "HPCPORT_HOME": str(hpc_home)},
-        cwd="/Users/liuce/Desktop/HPCPort",
+        cwd=Path(__file__).resolve().parents[1],
         capture_output=True, text=True,
     )
     assert p.returncode != 0
@@ -625,7 +625,7 @@ def test_cli_doctor_ports_and_aliases(hpc_home):
     r = subprocess.run(
         [sys.executable, "-m", "hpcport.cli", "doctor", "--json"],
         env={"PATH": "/usr/bin:/bin", "PYTHONPATH": "src", "HPCPORT_HOME": str(hpc_home)},
-        cwd="/Users/liuce/Desktop/HPCPort",
+        cwd=Path(__file__).resolve().parents[1],
         capture_output=True, text=True,
     )
     assert r.returncode == 0, r.stderr
@@ -1021,7 +1021,7 @@ def test_stdio_bridge_concurrent_ping_not_blocked_by_wait_for(hpc_home, tmp_path
         proc = subprocess.Popen(
             [sys.executable, "-m", "hpcport.cli", "mcp", "--project", "demo", "--port", str(port)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, bufsize=1, env=env, cwd="/Users/liuce/Desktop/HPCPort",
+            text=True, bufsize=1, env=env, cwd=Path(__file__).resolve().parents[1],
         )
         try:
             def send(obj):

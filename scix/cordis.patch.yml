@@ -1,0 +1,3 @@
+- insert:
+    - id: hpcport-scix
+      name: '@yckbz/hpcport-scix/host'

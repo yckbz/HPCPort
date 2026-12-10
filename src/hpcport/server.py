@@ -167,9 +167,19 @@ def build_mcp(daemon) -> MCPServer:
         unread = daemon.waits.pop_notices(project, skey)
         return messages.with_notices(text, unread)
 
+    def scix(ctx: Context):
+        if _ctx_header(ctx, "x-hpcport-scix-tool") == "1":
+            return getattr(daemon, "scix_watches", None)
+        return None
+
+    def track(ctx, project, session, kind, subject, **options):
+        if watches := scix(ctx):
+            watches.track(project, session, kind, subject,
+                          call_id=_ctx_header(ctx, "x-hpcport-scix-call"), **options)
+
     async def run_tool(ctx: Context, tool: str, args: dict, fn,
                        locked: bool = False, needs_project: bool = True,
-                       executor=None) -> CallToolResult:
+                       executor=None, outcomes=None) -> CallToolResult:
         proj, skey = _project_and_session(ctx, daemon)
         loop = asyncio.get_running_loop()
         on_tick = make_progress_cb(ctx, loop)
@@ -198,21 +208,30 @@ def build_mcp(daemon) -> MCPServer:
                     executor, contextvars.copy_context().run, invoke)
             is_err, res_tag = False, "ok"
         except NeedsApproval as e:
-            text = messages.gate_result(e)
+            watches = scix(ctx)
+            if watches and e.answer.get("pending"):
+                track(ctx, proj, skey, "approval", e.answer["approval"], approval=e.answer["approval"])
+            text = messages.gate_result(e, conversation=bool(watches))
             is_err = True
             res_tag = "%s (approval %s)" % (
                 "pending" if e.answer.get("pending") else "refused",
                 e.answer.get("approval"),
             )
         except ToolErrors as e:
+            watches = scix(ctx)
+            if watches and tool == "submit" and getattr(e, "code", None) == "unreachable_dispatch":
+                track(ctx, proj, skey, "batch", e.params.get("batch"), submit_no=e.params.get("submit_no"))
             text, is_err, res_tag = messages.error(e), True, "error: " + getattr(e, "code", str(e))
         with daemon.lock:
             audit(proj, skey, tool, args, res_tag)
         # A reply to a client that has gone reaches nobody: leave its notices
         # unread for the session's next call rather than consume them here.
-        if not is_err and needs_project and not await _client_gone(ctx):
+        if not is_err and needs_project and not scix(ctx) and not await _client_gone(ctx):
             text = wrap_notices(proj, skey, text)
-        return CallToolResult(content=[TextContent(type="text", text=text)], is_error=is_err)
+        return CallToolResult(
+            content=[TextContent(type="text", text=text)], is_error=is_err,
+            meta={"hpcportOutcomes": list(dict.fromkeys(filter(None, outcomes)))} if outcomes else None,
+        )
 
     def tool(name: str, description: str):
         return mcp.tool(name=name, description=description, structured_output=False)
@@ -230,12 +249,26 @@ def build_mcp(daemon) -> MCPServer:
     ) -> CallToolResult:
         args = dict(cluster=cluster, command=command, cwd=cwd, upload=upload,
                     timeout_s=timeout_s, background=background)
+        watches = scix(ctx)
+        outcomes = []
+
+        def fn(project, session, tick):
+            result = daemon.gateway.exec(
+                project, cluster, command, cwd, upload or (), timeout_s, background,
+                on_tick=tick, approval_wait_s=0 if watches else None,
+            )
+            op = result["op"]
+            approval = op["spec"].get("approval_id")
+            track(ctx, project, session, "op", op["id"], approval=approval, wake=op["state"] == "running")
+            if watches:
+                if result["status"] == "ended":
+                    outcomes.append(watches.operation_outcome(op))
+                if approval:
+                    outcomes.append(watches.outcome(project, "approval", approval, "approved"))
+            return messages.gateway_ok(result)
+
         return await run_tool(
-            ctx, "remote_exec", args,
-            lambda p, s, tick: messages.gateway_ok(
-                daemon.gateway.exec(p, cluster, command, cwd, upload or (), timeout_s,
-                                    background, on_tick=tick)
-            ),
+            ctx, "remote_exec", args, fn, outcomes=outcomes,
         )
 
     @tool("transfer", P.TOOL_TRANSFER)
@@ -248,12 +281,26 @@ def build_mcp(daemon) -> MCPServer:
         background: Annotated[bool, arg(P.ARG_BACKGROUND)] = False,
     ) -> CallToolResult:
         args = dict(src=src, dst=dst, exclude=exclude, timeout_s=timeout_s, background=background)
+        watches = scix(ctx)
+        outcomes = []
+
+        def fn(project, session, tick):
+            result = daemon.gateway.transfer(
+                project, src, dst, exclude or (), timeout_s, background,
+                on_tick=tick, approval_wait_s=0 if watches else None,
+            )
+            op = result["op"]
+            approval = op["spec"].get("approval_id")
+            track(ctx, project, session, "op", op["id"], approval=approval, wake=op["state"] == "running")
+            if watches:
+                if result["status"] == "ended":
+                    outcomes.append(watches.operation_outcome(op))
+                if approval:
+                    outcomes.append(watches.outcome(project, "approval", approval, "approved"))
+            return messages.gateway_ok(result)
+
         return await run_tool(
-            ctx, "transfer", args,
-            lambda p, s, tick: messages.gateway_ok(
-                daemon.gateway.transfer(p, src, dst, exclude or (), timeout_s, background,
-                                        on_tick=tick)
-            ),
+            ctx, "transfer", args, fn, outcomes=outcomes,
         )
 
     @tool("remote_stop", P.TOOL_REMOTE_STOP)
@@ -261,10 +308,16 @@ def build_mcp(daemon) -> MCPServer:
         id: Annotated[int, arg(P.ARG_OP_ID)],
         ctx: Context,
     ) -> CallToolResult:
-        return await run_tool(
-            ctx, "remote_stop", {"id": id},
-            lambda p, s, tick: messages.gateway_ok(daemon.gateway.stop(p, id, by="agent")),
-        )
+        watches = scix(ctx)
+        outcomes = []
+
+        def fn(p, s, tick):
+            result = daemon.gateway.stop(p, id, by="agent")
+            if watches and result["status"] == "ended":
+                outcomes.append(watches.operation_outcome(result["op"]))
+            return messages.gateway_ok(result)
+
+        return await run_tool(ctx, "remote_stop", {"id": id}, fn, outcomes=outcomes)
 
     # ---------------------------------------------------------------- Slurm job tools
     @tool("submit", P.TOOL_SUBMIT)
@@ -280,12 +333,16 @@ def build_mcp(daemon) -> MCPServer:
     ) -> CallToolResult:
         args = dict(cluster=cluster, workdir=workdir, scripts=scripts, desc=desc,
                     batch=batch, tag=tag, wait_s=wait_s)
+        watches = scix(ctx)
+
         def fn(p, s, tick):
             res = daemon.jobs.submit(p, cluster, workdir, scripts, desc, batch=batch, tag=tag,
-                                     wait_s=wait_s, on_tick=tick)
+                                     wait_s=0 if watches else wait_s, on_tick=tick)
+            track(ctx, p, s, "batch", res["batch"], approval=res["approval_id"],
+                  submit_no=res["submit_no"])
             if res.get("n_held"):
                 daemon.dispatch_soon()
-            return messages.submit_ok(res)
+            return messages.submit_ok(res, conversation=bool(watches))
 
         return await run_tool(ctx, "submit", args, fn)
 
@@ -295,6 +352,9 @@ def build_mcp(daemon) -> MCPServer:
         id: Annotated[str | None, arg(P.ARG_JOBS_ID)] = None,
         cluster: Annotated[str | None, arg(P.ARG_JOBS_CLUSTER)] = None,
     ) -> CallToolResult:
+        watches = scix(ctx)
+        outcomes = []
+
         def fn(p, s, tick):
             if id:
                 oid = parse_op_item(id)
@@ -302,19 +362,26 @@ def build_mcp(daemon) -> MCPServer:
                     op = daemon.gateway.op(oid)
                     if op is None or op["project"] != p:
                         raise GatewayError("unknown_op", id=oid)
+                    if watches:
+                        outcomes.append(watches.operation_outcome(op))
                     return messages.gateway_ok({"status": op["state"], "op": op, "waited": 0})
                 summ = daemon.jobs.summary(p, id)
                 if summ is None:
                     raise JobError("unknown_batch", batch=id)
+                if watches:
+                    outcomes.append(watches.batch_outcome(summ))
                 return messages.batch_detail(summ, daemon.jobs.job_rows(p, id))
             batches = daemon.jobs.overview(project=p, recent=15, cluster=cluster)
             ops = daemon.gateway.list(project=p, every=True)
             if cluster:
                 ops = [o for o in ops if cluster in (o["cluster"] or "").split(",")]
             unreg = daemon.jobs.unregistered(project=p)
+            if watches:
+                outcomes.extend(watches.batch_outcome(batch) for batch in batches)
+                outcomes.extend(watches.operation_outcome(op) for op in ops[:15])
             return messages.jobs_overview(batches, ops, unreg)
 
-        return await run_tool(ctx, "jobs", {"id": id, "cluster": cluster}, fn, locked=True)
+        return await run_tool(ctx, "jobs", {"id": id, "cluster": cluster}, fn, locked=True, outcomes=outcomes)
 
     @tool("cancel", P.TOOL_CANCEL)
     async def cancel(
@@ -324,12 +391,19 @@ def build_mcp(daemon) -> MCPServer:
         approval: Annotated[int | None, arg(P.ARG_CANCEL_APPROVAL)] = None,
         cluster: Annotated[str | None, arg(P.ARG_CANCEL_CLUSTER)] = None,
     ) -> CallToolResult:
+        watches = scix(ctx)
+        outcomes = []
+
         def fn(p, s, tick):
             def then(r):
                 daemon.submits.sweep()
                 daemon.submits.recheck(p)
                 daemon.notify_finished_batches(r.get("ended_pairs") or ())
                 daemon.waits.evaluate(render_result=lambda b: messages.wait_fired(b, daemon))
+                if watches:
+                    for project, name in r.get("ended_pairs") or ():
+                        if batch := daemon.jobs.summary(project, name):
+                            outcomes.append(watches.batch_outcome(batch))
                 return messages.cancel_ok(r)
 
             text = daemon.jobs.cancel(p, batch=batch, job_ids=job_ids,
@@ -341,7 +415,7 @@ def build_mcp(daemon) -> MCPServer:
         return await run_tool(
             ctx, "cancel", {"batch": batch, "job_ids": job_ids, "approval": approval,
                             "cluster": cluster},
-            fn,
+            fn, outcomes=outcomes,
         )
 
     @tool("wait_for", P.TOOL_WAIT_FOR)
@@ -366,6 +440,16 @@ def build_mcp(daemon) -> MCPServer:
         plain = None if groups is None else [g.model_dump() for g in groups]
         args = dict(groups=plain, fail_frac=fail_frac, timeout_h=timeout_h,
                     wait_s=wait_s, note=note)
+        watches = scix(ctx)
+        if watches:
+            def register(project, session, _tick):
+                wait = daemon.waits.register(
+                    project, session, groups=plain, fail_frac=fail_frac, timeout_h=timeout_h, note=note,
+                )
+                track(ctx, project, session, "wait", wait["id"])
+                return f"Registered background wait #{wait['id']}. HPCPort will notify this session."
+
+            return await run_tool(ctx, "wait_for", args, register, locked=True)
         stop = threading.Event()
         handoff = threading.Lock()
         taken: list[dict] = []

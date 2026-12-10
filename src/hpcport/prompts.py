@@ -189,6 +189,10 @@ SUBMIT_PENDING = (
     "(approval #{approval}) on the HPCPort Web dashboard. Call `open_dashboard(tab=\"approvals\")` "
     "if the user has not opened it yet; jobs will submit automatically once approved."
 )
+SCIX_SUBMIT_PENDING = (
+    "Batch `{batch}` registered ({n} job(s){res_part}). The job card in this conversation "
+    "is waiting for user approval #{approval}. Submission continues automatically after approval."
+)
 SUBMIT_REFUSED_INLINE = "Submission for batch `{batch}` was rejected by the user.{comment}"
 SUBMIT_CANCELLED_INLINE = "Submission for batch `{batch}` was cancelled while waiting for approval.{comment}"
 SUBMIT_APPROVED_INLINE = "User approved submission (#{approval}); submitted batch `{batch}` on `{cluster}` ({n} job(s): {sent_part}{held_part})."
@@ -209,6 +213,11 @@ GATE_PENDING = (
     "Operation blocked pending user approval (approval #{approval}: {reasons}). "
     "Ask the user to approve it on the HPCPort Web dashboard (you may call `open_dashboard`), "
     "then retry the exact same tool call once approved."
+)
+SCIX_GATE_PENDING = (
+    "Operation paused for approval #{approval}: {reasons}. "
+    "The user can review it on the job card in this conversation. "
+    "Wait for the decision before retrying the exact request."
 )
 GATE_REFUSED = "Operation denied by the user (approval #{approval}: {reasons}).{comment}"
 

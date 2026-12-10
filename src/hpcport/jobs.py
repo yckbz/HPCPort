@@ -354,6 +354,7 @@ class JobService:
                     "unreachable_dispatch",
                     cluster=cluster,
                     batch=batch,
+                    submit_no=submit_no,
                     error=dispatch_transport_err,
                     n_sent=n_sent,
                     n_held=n_held,
@@ -377,6 +378,7 @@ class JobService:
         return {
             "project": project,
             "batch": batch,
+            "submit_no": submit_no,
             "cluster": cluster,
             "workdir": wd,
             "tag": tag,

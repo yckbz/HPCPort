@@ -126,6 +126,35 @@ html, body {
   gap: 8px;
 }
 
+[data-hpcport-embedded] .topbar-inner {
+  padding: 8px clamp(12px, 2vw, 24px);
+  gap: 8px 14px;
+}
+
+[data-hpcport-embedded] .topbar .brand-icon,
+[data-hpcport-embedded] .topbar .brand-title {
+  display: none;
+}
+
+.project-actions {
+  gap: 8px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+.project-chat-button {
+  gap: 9px;
+}
+
+.project-chat-chevron {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-top: 1.5px solid currentColor;
+  border-right: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+
 .brand-mark {
   display: inline-flex;
   align-items: center;

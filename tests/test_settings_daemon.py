@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from hpcport import config, versions
 from hpcport.daemon import Daemon
 
@@ -172,7 +174,7 @@ def test_duplicate_daemon_does_not_clobber_token_or_running_daemon(hpc_home, tmp
         # Second manual `hpcport daemon` must exit non-zero WITHOUT overwriting token or pid
         dup = subprocess.run(
             [sys.executable, "-m", "hpcport.cli", "--port", str(port), "daemon"],
-            env=env, cwd="/Users/liuce/Desktop/HPCPort",
+            env=env, cwd=Path(__file__).resolve().parents[1],
             capture_output=True, text=True, timeout=10,
         )
         assert dup.returncode != 0

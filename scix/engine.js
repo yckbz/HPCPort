@@ -1,0 +1,206 @@
+import { execFile, spawn } from "node:child_process";
+import { access, mkdir, open, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+
+const execute = promisify(execFile);
+const packageDir = fileURLToPath(new URL("./", import.meta.url));
+const protocol = 4;
+const inheritedVariables = [
+  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+  "TERM", "TZ", "SSH_AUTH_SOCK",
+];
+
+export class Engine {
+  constructor({ data, legacy, python, signal, packageRoot = packageDir }) {
+    this.data = data;
+    this.legacy = legacy;
+    this.resolvePython = python;
+    this.signal = signal;
+    this.packageRoot = packageRoot;
+  }
+
+  async python() {
+    this.resolving ??= this.resolvePython().catch(error => {
+      this.resolving = undefined;
+      throw error;
+    });
+    const runtime = await this.resolving;
+    const inherited = Object.fromEntries(inheritedVariables
+      .filter(key => process.env[key] !== undefined)
+      .map(key => [key, process.env[key]]));
+    return {
+      python: runtime.python,
+      env: {
+        ...inherited,
+        ...runtime.env,
+        PYTHONPATH: join(this.packageRoot, "python"),
+        PYTHONNOUSERSITE: "1",
+        PYTHONDONTWRITEBYTECODE: "1",
+        HPCPORT_HOME: this.data,
+      },
+    };
+  }
+
+  args(action) {
+    return ["-B", "-m", "hpcport.scix", action, "--data", this.data, "--source", this.legacy];
+  }
+
+  async setup(action, options = []) {
+    const { python, env } = await this.python();
+    const result = await execute(python, [...this.args(action), ...options], {
+      env, cwd: this.packageRoot, signal: this.signal, timeout: 60000,
+    }).catch(error => {
+      if (error.stdout) {
+        const answer = JSON.parse(error.stdout);
+        if (answer.error) throw new Error(answer.error);
+      }
+      throw new Error("Unable to prepare the HPCPort data directory.");
+    });
+    return JSON.parse(result.stdout);
+  }
+
+  endpoint() {
+    this.connecting ??= this.connect().finally(() => { this.connecting = undefined; });
+    return this.connecting;
+  }
+
+  async initialized() {
+    try {
+      await access(join(this.data, ".scix-initialized"));
+      return true;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      return false;
+    }
+  }
+
+  async existing() {
+    const path = join(this.data, "run", "scix.json");
+    try {
+      const endpoint = JSON.parse(await readFile(path, "utf8"));
+      const response = await this.fetch(endpoint, "/api/health", {
+        signal: AbortSignal.timeout(1200),
+      });
+      if (response.ok) return endpoint;
+    } catch (error) {
+      if (error.code && error.code !== "ENOENT") throw error;
+    }
+  }
+
+  async connect() {
+    const running = await this.existing();
+    if (running?.protocol === protocol) return running;
+    if (running) await this.replaceEngine(running);
+    if (!(await this.initialized())) throw new Error("Open the HPCPort workbench and choose how to set up its data.");
+    const { python, env } = await this.python();
+    await mkdir(join(this.data, "run"), { mode: 0o700, recursive: true });
+    const log = await open(join(this.data, "run", "scix.log"), "a", 0o600);
+    let spawnError;
+    try {
+      const child = spawn(python, this.args("serve"), {
+        env, cwd: this.packageRoot, detached: true, stdio: ["ignore", log.fd, log.fd],
+      });
+      child.once("error", error => { spawnError = error; });
+      child.unref();
+    } finally {
+      await log.close();
+    }
+    const expires = Date.now() + 15000;
+    while (Date.now() < expires) {
+      this.signal.throwIfAborted();
+      if (spawnError) throw new Error("Unable to launch the bundled HPCPort service.");
+      const endpoint = await this.existing();
+      if (endpoint?.protocol === protocol) return endpoint;
+      await delay(150, undefined, { signal: this.signal });
+    }
+    throw new Error("The bundled HPCPort service did not become ready.");
+  }
+
+  async replaceEngine(endpoint) {
+    const response = await this.fetch(endpoint, "/api/ops?all=1");
+    if (!response.ok) throw new Error("Cannot verify that the HPCPort plugin service is ready to update.");
+    const { ops } = await response.json();
+    if (ops.some(op => op.kind === "transfer" && op.state === "running")) {
+      throw new Error("HPCPort will finish updating after the running file transfers end.");
+    }
+    const { stdout: listener } = await execute("/usr/sbin/lsof", [
+      "-a", "-ti", `TCP:${endpoint.port}`, "-sTCP:LISTEN",
+    ], { signal: this.signal, timeout: 3000 });
+    const pid = Number(listener.trim());
+    if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error("Unable to identify the HPCPort plugin service.");
+    const { stdout: command } = await execute("/bin/ps", [
+      "-ww", "-p", String(pid), "-o", "command=",
+    ], { signal: this.signal, timeout: 3000 });
+    if (!command.includes(` -m hpcport.scix serve --data ${this.data} --source `)) {
+      throw new Error("The listener is outside this HPCPort plugin data directory.");
+    }
+    process.kill(pid, "SIGTERM");
+    const expires = Date.now() + 8000;
+    while (Date.now() < expires) {
+      if (!(await this.existing())) return;
+      await delay(150, undefined, { signal: this.signal });
+    }
+    throw new Error("The previous HPCPort plugin service is still stopping.");
+  }
+
+  fetch(endpoint, path, options = {}) {
+    const { port, token } = endpoint;
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof token !== "string") {
+      throw new Error("Invalid HPCPort service endpoint.");
+    }
+    const signal = options.signal ? AbortSignal.any([this.signal, options.signal]) : this.signal;
+    return fetch(new URL(path, `http://127.0.0.1:${port}`), {
+      ...options, signal, redirect: "error",
+      headers: { ...options.headers, "x-hpcport-desktop": token },
+    });
+  }
+
+  async request(path, options) {
+    return this.fetch(await this.endpoint(), path, options);
+  }
+
+  async rpc(method, params, { cwd, owner, callId, signal } = {}) {
+    const endpoint = await this.endpoint();
+    const transport = await this.fetch(endpoint, "/mcp", {
+      method: "POST", signal,
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "initialize", params: {
+          protocolVersion: "2025-11-25", capabilities: {},
+          clientInfo: { name: "HPCPort SciX", version: "0.4.0" },
+        },
+      }),
+    });
+    if (!transport.ok) throw new Error(`HPCPort handshake returned HTTP ${transport.status}.`);
+    const initialized = await transport.json();
+    if (initialized.error) throw new Error(initialized.error.message);
+    const session = transport.headers.get("mcp-session-id");
+    if (!session) throw new Error("HPCPort did not issue a tool session ID.");
+    const headers = {
+      "content-type": "application/json", accept: "application/json, text/event-stream",
+      "mcp-session-id": session, "mcp-protocol-version": initialized.result.protocolVersion,
+      ...(cwd && { "x-hpcport-cwd-encoded": encodeURIComponent(cwd) }),
+      ...(owner && { "x-hpcport-client": owner }),
+      ...(callId && { "x-hpcport-scix-call": encodeURIComponent(callId) }),
+    };
+    const send = (request, signal) => this.fetch(endpoint, "/mcp", {
+      method: "POST", headers, signal, body: JSON.stringify({ jsonrpc: "2.0", ...request }),
+    });
+    try {
+      const notice = await send({ method: "notifications/initialized" }, signal);
+      if (!notice.ok) throw new Error("Unable to initialize the HPCPort tool session.");
+      const response = await send({ id: 2, method, params }, signal);
+      if (!response.ok) throw new Error(`HPCPort returned HTTP ${response.status}.`);
+      const reply = await response.json();
+      if (reply.error) throw new Error(reply.error.message);
+      return reply.result;
+    } finally {
+      await this.fetch(endpoint, "/mcp", {
+        method: "DELETE", headers, signal: AbortSignal.timeout(1500),
+      }).then(response => response.body?.cancel()).catch(() => {});
+    }
+  }
+}

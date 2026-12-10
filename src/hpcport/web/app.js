@@ -3,6 +3,11 @@
 const i18nUrl = new URL("./i18n.js", import.meta.url);
 i18nUrl.search = new URL(import.meta.url).search;
 const { createI18n } = await import(i18nUrl);
+const desktopToken = document.querySelector('meta[name="hpcport-desktop"]')?.content;
+const embedded = Boolean(desktopToken && window.parent !== window);
+const dashboardBase = desktopToken ? new URL("..", import.meta.url).pathname.replace(/\/$/, "") : "";
+const dashboardUrl = path => dashboardBase + path;
+if (embedded) document.documentElement.dataset.hpcportEmbedded = "";
 
 const ALLOWABLE_RULES = ["scancel", "outside", "root", "startup", "crontab", "remote", "killall"];
 const VALID_TABS = new Set(["approvals", "jobs", "audit", "settings"]);
@@ -12,7 +17,8 @@ const i18n = createI18n(localStorage.getItem("hpcport_lang") || "auto");
 const state = {
   authenticated: false,
   tab: "approvals",
-  project: localStorage.getItem("hpcport_project") || "",
+  project: (embedded ? new URL(location.href).searchParams.get("project") : null)
+    ?? localStorage.getItem("hpcport_project") ?? "",
   theme: localStorage.getItem("hpcport_theme") || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
   alertsEnabled: localStorage.getItem("hpcport_alerts") === "1",
   showHistory: false,
@@ -157,15 +163,17 @@ async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
   if (method !== "GET") {
     headers["X-HPCPort-UI"] = "1";
+    if (desktopToken) headers["X-HPCPort-Panel"] = desktopToken;
     if (opts.body !== undefined) {
       headers["Content-Type"] = "application/json";
     }
   }
-  const resp = await fetch(path, {
+  const resp = await fetch(dashboardUrl(path), {
     method,
     headers,
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     credentials: "same-origin",
+    signal: opts.signal,
   });
   let data = {};
   try {
@@ -264,14 +272,18 @@ function showAppShell() {
   document.getElementById("app-shell").classList.remove("hidden");
   applyActiveTabDom(state.tab);
   applyStaticLabels();
-  connectSSE();
-  refreshAll();
+  if (desktopToken) {
+    connectDesktopUpdates();
+  } else {
+    connectSSE();
+    refreshAll();
+  }
 }
 
-function readHashTab() {
+function readHashTab(defaultTab = "approvals") {
   const h = (location.hash || "").replace(/^#/, "").trim();
   if (VALID_TABS.has(h)) return h;
-  return "approvals";
+  return defaultTab;
 }
 
 function switchTab(tab, pushHash = true) {
@@ -282,29 +294,55 @@ function switchTab(tab, pushHash = true) {
   refreshActiveTab();
 }
 
-// ------------------------------------------------------------------ SSE
+// ------------------------------------------------------------------ Live updates
+function setLiveConnected(connected) {
+  state.sseConnected = connected;
+  document.getElementById("sse-indicator").classList.toggle("connected", connected);
+  document.getElementById("sse-label").textContent = i18n.t(
+    connected ? "liveConnected" : "liveReconnecting");
+}
+
+function connectDesktopUpdates() {
+  state.sse?.close();
+  const stop = new AbortController();
+  let timer;
+  let previous;
+  state.sse = { close() { stop.abort(); clearTimeout(timer); } };
+
+  async function update() {
+    try {
+      const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(8000)]);
+      const snapshot = await api("/updates", { signal });
+      if (stop.signal.aborted) return;
+      if (!state.sseConnected || previous?.generation !== snapshot.generation) {
+        scheduleRefresh("all");
+      }
+      for (const [event, revision] of Object.entries(snapshot.revisions)) {
+        if (previous?.revisions[event] !== revision) scheduleRefresh(event);
+      }
+      previous = snapshot;
+      setLiveConnected(true);
+    } catch {
+      if (!stop.signal.aborted) setLiveConnected(false);
+    } finally {
+      if (!stop.signal.aborted) timer = setTimeout(update, 2500);
+    }
+  }
+  update();
+}
+
 function connectSSE() {
   if (state.sse) state.sse.close();
-  const es = new EventSource("/api/events");
+  const es = new EventSource(dashboardUrl("/api/events"));
   state.sse = es;
-  const pill = document.getElementById("sse-indicator");
-
-  es.addEventListener("connected", () => {
-    state.sseConnected = true;
-    pill.classList.add("connected");
-    document.getElementById("sse-label").textContent = i18n.t("liveConnected");
-  });
+  es.addEventListener("connected", () => setLiveConnected(true));
 
   es.addEventListener("settings_changed", () => scheduleRefresh("settings_changed"));
   es.addEventListener("jobs_changed", () => scheduleRefresh("jobs_changed"));
   es.addEventListener("ops_changed", () => scheduleRefresh("ops_changed"));
   es.addEventListener("approvals_changed", () => scheduleRefresh("approvals_changed"));
 
-  es.onerror = () => {
-    state.sseConnected = false;
-    pill.classList.remove("connected");
-    document.getElementById("sse-label").textContent = i18n.t("liveReconnecting");
-  };
+  es.onerror = () => setLiveConnected(false);
 }
 
 function scheduleRefresh(eventName = "all") {
@@ -343,6 +381,26 @@ function isEditingInside(el) {
 
 function isRetiredProject(project = state.project) {
   return state.snapshot?.retired_projects?.includes(project) || false;
+}
+
+function restoreDesktopView() {
+  const key = `hpcport_desktop_view:${state.project}`;
+  let view = {};
+  try { view = JSON.parse(localStorage.getItem(key) || "{}") ?? {}; } catch { /* invalid view state */ }
+  state.batchFilterStatus = ["active", "finished", "failed"].includes(view.status) ? view.status : "all";
+  state.batchFilterCluster = typeof view.cluster === "string" ? view.cluster : "";
+  state.showHistory = view.history === true;
+  state.auditTool = typeof view.auditTool === "string" ? view.auditTool : "";
+  state.auditLimit = [50, 200, 500].includes(view.auditLimit) ? view.auditLimit : 50;
+  return VALID_TABS.has(view.tab) ? view.tab : "approvals";
+}
+
+function rememberDesktopView() {
+  if (!embedded) return;
+  localStorage.setItem(`hpcport_desktop_view:${state.project}`, JSON.stringify({
+    tab: state.tab, status: state.batchFilterStatus, cluster: state.batchFilterCluster,
+    history: state.showHistory, auditTool: state.auditTool, auditLimit: state.auditLimit,
+  }));
 }
 
 function resetBatchFilters() {
@@ -400,8 +458,9 @@ async function refreshAll(eventsOrFlag = null) {
     const names = (snap.projects || []).map((p) => p.name);
     const retired = snap.retired_projects || [];
     if (state.project && !names.includes(state.project) && !isRetiredProject()) {
+      if (localStorage.getItem("hpcport_project") === state.project) localStorage.removeItem("hpcport_project");
       state.project = "";
-      localStorage.setItem("hpcport_project", "");
+      if (embedded) restoreDesktopView();
     }
     if (!wasRetired && isRetiredProject()) resetBatchFilters();
     if (wantAll || names.join("\0") !== prevNames || retired.join("\0") !== prevRetired) {
@@ -430,6 +489,7 @@ async function refreshAll(eventsOrFlag = null) {
 
 async function refreshActiveTab() {
   if (!state.authenticated) return;
+  rememberDesktopView();
   const { project, tab } = state;
   const retired = isRetiredProject();
   const request = ++state.tabRequest;
@@ -1833,6 +1893,7 @@ function renderJobs() {
     btn.onclick = () => {
       state.batchFilterStatus = btn.dataset.batchFilter;
       state.paging.batches.page = 1;
+      rememberDesktopView();
       renderJobs();
     };
   });
@@ -2274,6 +2335,13 @@ function renderSettings() {
     btn.onclick = () => openAttachModal(btn.dataset.attachProject);
   });
 
+  for (const btn of el.querySelectorAll("[data-open-project-chat]")) {
+    btn.onclick = (event) => {
+      if (!event.isTrusted) return;
+      window.parent.postMessage({ type: "hpcport:open-project", project: btn.dataset.openProjectChat }, "*");
+    };
+  }
+
   bindBudgetButtons(el);
 
   el.querySelectorAll("[data-retire-project]").forEach((btn) => {
@@ -2420,7 +2488,13 @@ function renderProjectCard(p) {
             ${esc(i18n.t("localDirLabel"))}: ${esc(d.local_dir || i18n.t("noLocalDir"))}
           </div>
         </div>
-        <div class="flex-row" style="gap:8px">
+        <div class="flex-row project-actions">
+          ${embedded && d.local_dir && cnames.length ? `
+            <button type="button" class="btn btn-primary btn-sm project-chat-button" data-open-project-chat="${esc(p.name)}">
+              ${esc(i18n.t("openProjectChat", { project: p.name }))}
+              <span class="project-chat-chevron" aria-hidden="true"></span>
+            </button>
+          ` : ""}
           <button type="button" class="btn btn-soft btn-sm" data-attach-project="${esc(p.name)}">+ ${esc(i18n.t("attachServer"))}</button>
           <button type="button" class="btn btn-danger btn-sm" data-retire-project="${esc(p.name)}">${esc(i18n.t("retireProject"))}</button>
         </div>
@@ -2858,6 +2932,8 @@ async function openProjectRetirementModal(project) {
 
 function openAttachModal(projectName) {
   const presets = (state.snapshot && state.snapshot.presets) || [];
+  const project = state.snapshot?.projects?.find((item) => item.name === projectName);
+  const firstServer = embedded && project?.data?.local_dir && !Object.keys(project.data.clusters || {}).length;
   if (!presets.length) {
     openModal(i18n.t("attachModalTitle", { project: projectName }), `
       <p class="muted text-sm" style="margin-top:0">${esc(i18n.t("noPresetsToAttach"))}</p>
@@ -2904,6 +2980,10 @@ function openAttachModal(projectName) {
       closeModal();
       toast(i18n.t("attachedToast", { cluster, project: projectName }));
       await refreshAll();
+      if (firstServer) {
+        [...document.querySelectorAll("[data-open-project-chat]")]
+          .find((button) => button.dataset.openProjectChat === projectName)?.focus();
+      }
     } catch (err) {
       toast(err.message, true);
     }
@@ -3024,9 +3104,11 @@ function wireEvents() {
 
   // Project switcher
   document.getElementById("project-select").onchange = (e) => {
-    if (isRetiredProject() || isRetiredProject(e.target.value)) resetBatchFilters();
+    const resetFilters = isRetiredProject() || isRetiredProject(e.target.value);
     state.project = e.target.value;
     localStorage.setItem("hpcport_project", state.project);
+    if (embedded) restoreDesktopView();
+    if (resetFilters) resetBatchFilters();
     refreshActiveTab();
   };
 
@@ -3137,14 +3219,14 @@ async function boot() {
   applyTheme();
   wireEvents();
   try {
-    const resp = await fetch("/api/auth/status", { credentials: "same-origin" });
+    const resp = await fetch(dashboardUrl("/api/auth/status"), { credentials: "same-origin" });
     const st = await resp.json();
     if (!localStorage.getItem("hpcport_lang") && st.language) {
       i18n.setLang(st.language);
     } else {
       i18n.setLang(i18n.lang);
     }
-    state.tab = readHashTab();
+    state.tab = readHashTab(embedded ? restoreDesktopView() : "approvals");
     if (st.authenticated) {
       showAppShell();
     } else {
