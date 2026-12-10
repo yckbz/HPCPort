@@ -12,4 +12,4 @@ A remote command or transfer returns its result in the call when it finishes wit
 
 Individual background jobs can wake their conversation automatically. A `wait_for` call takes over notifications for its selected batches and operations in that conversation. Member cards keep updating, including work that ends after the wait resolves. The group wakes the conversation once when its condition is met or its deadline passes. An explicitly set failure threshold can also resolve the wait early.
 
-Build with `python3 scix/build.py --python /path/to/scix/python3`. Install the resulting ZIP with SciX's local plugin installer. The bundle targets macOS and must be built on the target architecture for the managed Python ABI.
+Build a ZIP for SciX's local plugin installer with `python3 scix/build.py --python /path/to/scix/python3`, or an npm-compatible `.tgz` package (for `bohr plugins upload`) with `--format tgz` or a `.tgz`/`.tar.gz` `--output` path. The bundle targets macOS and must be built on the target architecture for the managed Python ABI.

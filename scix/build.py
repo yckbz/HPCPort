@@ -1,30 +1,106 @@
-"""Build a SciX bundle using wheels for its managed CPython runtime."""
+"""Build a SciX bundle (.zip or npm-compatible .tgz) using wheels for its managed CPython runtime."""
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "scix"
+FORMATS = ("zip", "tgz")
 
 
 def run(*argv: str, **kwargs):
     return subprocess.run(argv, check=True, **kwargs)
 
 
+def _format_from_path(path: Path) -> str | None:
+    name = path.name.lower()
+    if name.endswith(".zip"):
+        return "zip"
+    if name.endswith((".tgz", ".tar.gz")):
+        return "tgz"
+    return None
+
+
+def resolve_output(output: Path | None, fmt: str | None) -> tuple[Path, str]:
+    """Resolve output path and archive format (`zip` or `tgz`), rejecting mismatches."""
+    if fmt is not None and fmt not in FORMATS:
+        raise ValueError(f"Unsupported archive format: {fmt}")
+    if output is None:
+        resolved_fmt = fmt or "zip"
+        return ROOT / "dist" / f"hpcport-scix.{resolved_fmt}", resolved_fmt
+    if output.is_dir():
+        raise ValueError(f"--output must be a file path, not a directory: {output}")
+    inferred = _format_from_path(output)
+    if fmt is not None:
+        if inferred is not None and inferred != fmt:
+            raise ValueError(f"--output {output} does not match --format {fmt}")
+        return output, fmt
+    if inferred is None:
+        raise ValueError(f"Cannot infer archive format from {output}; use .zip, .tgz, .tar.gz, or pass --format")
+    return output, inferred
+
+
+def _normalize_tarinfo(info: tarfile.TarInfo) -> tarfile.TarInfo:
+    info.uid = 0
+    info.gid = 0
+    info.uname = ""
+    info.gname = ""
+    return info
+
+
+def write_archive(bundle: Path, output: Path, fmt: str) -> None:
+    """Write `bundle` atomically as a `.zip` or an npm-compatible `package/` `.tgz`."""
+    if fmt not in FORMATS:
+        raise ValueError(f"Unsupported archive format: {fmt}")
+    files = sorted(path for path in bundle.rglob("*") if path.is_file())
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_tmp = tempfile.mkstemp(prefix=f".{output.name}.", suffix=".tmp", dir=output.parent)
+    os.close(fd)
+    tmp = Path(raw_tmp)
+    try:
+        if fmt == "zip":
+            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for path in files:
+                    archive.write(path, path.relative_to(bundle).as_posix())
+        else:
+            with (
+                tmp.open("wb") as raw,
+                gzip.GzipFile(filename="", mode="wb", fileobj=raw) as gz,
+                tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT, dereference=True) as archive,
+            ):
+                for path in files:
+                    rel = path.relative_to(bundle).as_posix()
+                    archive.add(path, arcname=f"package/{rel}", recursive=False, filter=_normalize_tarinfo)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, output)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", required=True, help="SciX managed Python, or the same Python ABI")
-    parser.add_argument("--output", type=Path, default=ROOT / "dist" / "hpcport-scix.zip")
+    parser.add_argument("--format", choices=FORMATS, default=None,
+                        help="Archive format (zip or npm-compatible tgz; inferred from --output when omitted)")
+    parser.add_argument("--output", type=Path, default=None,
+                        help="Output archive path (defaults to dist/hpcport-scix.<format>)")
     args = parser.parse_args()
+    try:
+        output, fmt = resolve_output(args.output, args.format)
+    except ValueError as err:
+        parser.error(str(err))
     with tempfile.TemporaryDirectory() as temporary:
         bundle = Path(temporary) / "hpcport-scix"
         bundle.mkdir()
@@ -60,12 +136,8 @@ print('export const toolDefinitions = ' + json.dumps([
         if len(definitions) != 10 or not all("inputSchema" in tool for tool in definitions):
             raise RuntimeError("Failed to generate all ten MCP tool schemas")
         (bundle / "tools.generated.js").write_text(generated, encoding="utf-8")
-        files = sorted(path for path in bundle.rglob("*") if path.is_file())
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(args.output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for path in files:
-                archive.write(path, path.relative_to(bundle))
-        print(args.output)
+        write_archive(bundle, output, fmt)
+        print(output)
 
 
 if __name__ == "__main__":

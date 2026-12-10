@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
+from pathlib import Path
 import shlex
+import stat
+import tarfile
+import zipfile
 
 import pytest
 from starlette.testclient import TestClient
@@ -351,3 +356,68 @@ def test_conversation_info_and_errors_use_conversation_texts(hpc_home, tmp_path)
         unbound = _mcp_call(client, "/mcp", sid, 3, "tools/call", {"name": "jobs", "arguments": {}})["result"]
         assert unbound["isError"] and "HPCPort management page" in unbound["content"][0]["text"]
         assert "hpcport mcp" not in unbound["content"][0]["text"]
+
+
+def _load_scix_build():
+    path = Path(__file__).resolve().parents[1] / "scix" / "build.py"
+    spec = importlib.util.spec_from_file_location("scix_build", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_build_resolve_output_infers_format_and_rejects_mismatches(tmp_path):
+    build = _load_scix_build()
+    assert build.resolve_output(None, None) == (build.ROOT / "dist" / "hpcport-scix.zip", "zip")
+    assert build.resolve_output(None, "tgz") == (build.ROOT / "dist" / "hpcport-scix.tgz", "tgz")
+    assert build.resolve_output(tmp_path / "pkg.zip", None) == (tmp_path / "pkg.zip", "zip")
+    assert build.resolve_output(tmp_path / "pkg.tgz", None) == (tmp_path / "pkg.tgz", "tgz")
+    assert build.resolve_output(tmp_path / "pkg.tar.gz", None) == (tmp_path / "pkg.tar.gz", "tgz")
+    assert build.resolve_output(tmp_path / "PKG.TGZ", None) == (tmp_path / "PKG.TGZ", "tgz")
+    assert build.resolve_output(tmp_path / "pkg.bundle", "tgz") == (tmp_path / "pkg.bundle", "tgz")
+
+    for bad_args in (
+        (tmp_path / "pkg.zip", "tgz"),
+        (tmp_path / "pkg.tgz", "zip"),
+        (tmp_path / "pkg.tar.gz", "zip"),
+        (tmp_path / "pkg.bundle", None),
+        (tmp_path, "tgz"),
+    ):
+        with pytest.raises(ValueError):
+            build.resolve_output(*bad_args)
+
+
+def test_build_write_archive_produces_matching_zip_and_npm_tgz(tmp_path):
+    build = _load_scix_build()
+    bundle = tmp_path / "bundle"
+    (bundle / "python").mkdir(parents=True)
+    (bundle / "package.json").write_text('{"name":"@yckbz/hpcport-scix","version":"0.5.0"}\n', encoding="utf-8")
+    mod = bundle / "python" / "mod.py"
+    mod.write_text("VALUE = 1\n", encoding="utf-8")
+    script = bundle / "python" / "run.sh"
+    script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    script.chmod(0o755)
+    (bundle / "python" / "alias.py").symlink_to(mod)
+
+    zip_out = tmp_path / "out" / "bundle.zip"
+    tgz_out = tmp_path / "out" / "bundle.tgz"
+    build.write_archive(bundle, zip_out, "zip")
+    build.write_archive(bundle, tgz_out, "tgz")
+
+    with zipfile.ZipFile(zip_out) as archive:
+        assert archive.testzip() is None
+        zip_names = sorted(archive.namelist())
+        assert zip_names == ["package.json", "python/alias.py", "python/mod.py", "python/run.sh"]
+        assert archive.read("python/alias.py") == b"VALUE = 1\n"
+
+    with tarfile.open(tgz_out, "r:gz") as archive:
+        members = archive.getmembers()
+        assert [m.name for m in members] == [f"package/{name}" for name in zip_names]
+        by_name = {m.name: m for m in members}
+        assert all(m.isreg() and m.uid == 0 and m.gid == 0 and m.uname == "" and m.gname == "" for m in members)
+        assert stat.S_IMODE(by_name["package/python/run.sh"].mode) & 0o111 == 0o111
+        assert archive.extractfile(by_name["package/python/alias.py"]).read() == b"VALUE = 1\n"
+
+    assert stat.S_IMODE(zip_out.stat().st_mode) == 0o644
+    assert stat.S_IMODE(tgz_out.stat().st_mode) == 0o644
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["bundle.tgz", "bundle.zip"]
