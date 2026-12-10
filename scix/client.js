@@ -492,15 +492,38 @@ window.__ModuleLoader__.load({
             }));
         }
 
-        function addPage(id, label, component, icon) {
+        // Outline icons on a 24-unit grid that follow the sidebar's text colour.
+        const icon = (...children) => () => h("svg", {
+          "aria-hidden": true, focusable: "false", width: 20, height: 20, viewBox: "0 0 24 24",
+          fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round",
+          strokeLinejoin: "round", style: { display: "block", flex: "none" },
+        }, ...children);
+        const indicator = d => h("path", { d, strokeWidth: 2.4 });
+        // Two interconnected servers: the compute cluster reached from a conversation.
+        const clusterIcon = icon(
+          h("rect", { x: 3, y: 4, width: 14, height: 6.5, rx: 1.8 }),
+          h("rect", { x: 3, y: 13.5, width: 14, height: 6.5, rx: 1.8 }),
+          indicator("M6.5 7.25h.01M6.5 16.75h.01"),
+          h("path", { d: "M10 7.25h3.5M10 16.75h3.5" }),
+          h("path", { d: "M17 7.25h2a1.5 1.5 0 0 1 1.5 1.5v6.5a1.5 1.5 0 0 1-1.5 1.5h-2" }));
+        // One server above two sliders: settings, approvals and jobs.
+        const managementIcon = icon(
+          h("rect", { x: 3, y: 3.5, width: 18, height: 6.5, rx: 1.8 }),
+          indicator("M6.5 6.75h.01"),
+          h("path", { d: "M10 6.75h7.5" }),
+          h("path", { d: "M3 14.5h8.5M15.5 14.5H21M3 19.5h3.5M10.5 19.5H21" }),
+          h("circle", { cx: 13.5, cy: 14.5, r: 2 }),
+          h("circle", { cx: 8.5, cy: 19.5, r: 2 }));
+
+        function addPage(id, label, component, renderIcon) {
           ctx.slots.inject("main", () => ctx.slots.register({ name: "main", key: id }, component));
           ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({
             name: "sidebar.panellist", id, label, order: id === launcher ? 60 : 61,
-          }, () => h("span", { "aria-hidden": true }, icon)));
+          }, renderIcon));
         }
 
-        addPage(launcher, "HPCPort", Launcher, "▸");
-        addPage(management, "HPCPort 管理", Management, "▤");
+        addPage(launcher, "HPCPort", Launcher, clusterIcon);
+        addPage(management, "HPCPort 管理", Management, managementIcon);
 
         ctx.slots.inject("conversation.session.header.utilities", () => ctx.slots.register({
           name: "conversation.session.header.utilities", id: "hpcport-manage", order: 90,
