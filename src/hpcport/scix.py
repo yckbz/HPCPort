@@ -26,6 +26,7 @@ from . import config, messages, slurm
 from .cli import _write_atomic
 from .daemon import Daemon
 from .server import COOKIE_NAME, build_app
+from .waits import parse_op_item, wait_items
 
 
 class ImportBlocked(Exception):
@@ -174,6 +175,34 @@ class SessionWatches:
                     (owner, project, kind, subject),
                 )
 
+    def register_wait(self, project, owner, *, call_id, groups, fail_frac, timeout_h, note):
+        with self.daemon.lock, self.db.transaction():
+            if call_id:
+                card = self.card_row(owner, unquote(call_id))
+                if card and card["project"] == project and card["kind"] == "wait":
+                    return int(card["subject"])
+            wait = self.daemon.waits.register(
+                project, owner, groups=groups, timeout_h=timeout_h, note=note,
+                fail_frac=1.0 if fail_frac is None else fail_frac,
+            )
+            self.track(project, owner, "wait", wait["id"], call_id=call_id)
+            self._claim_wait_members(owner, project, wait["groups"])
+            return wait["id"]
+
+    def _claim_wait_members(self, owner, project, groups):
+        for item in wait_items(groups):
+            op_id = parse_op_item(item)
+            key = (owner, project, "batch", item) if op_id is None else (owner, project, "op", str(op_id))
+            self.db.run(
+                "DELETE FROM scix_watches WHERE session_key=? AND project=? AND kind=? AND subject=?",
+                key,
+            )
+            self.db.run(
+                "UPDATE scix_deliveries SET acknowledged=1 "
+                "WHERE session_key=? AND project=? AND kind=? AND subject=? AND acknowledged=0",
+                key,
+            )
+
     def card_row(self, session, call_id):
         return self.db.one("SELECT * FROM scix_cards WHERE session_key=? AND call_id=?",
                            (session, call_id))
@@ -316,9 +345,22 @@ class SessionWatches:
                 return self.batch_outcome(batch)
         return self.outcome(project, kind, subject, status)
 
-    def pending(self):
+    def pending(self, session=None):
         with self.daemon.lock, self.db.transaction():
-            for row in self.db.all("SELECT * FROM scix_watches ORDER BY id"):
+            # A group's members can acquire a watch while the group is open, for
+            # example when new jobs are added to one of its batches.
+            for wait in self.db.all(
+                "SELECT w.session_key,w.project,w.groups FROM scix_watches s "
+                "JOIN waits w ON w.id=CAST(s.subject AS INTEGER) AND w.project=s.project "
+                "AND w.session_key=s.session_key WHERE s.kind='wait' "
+                "AND (? IS NULL OR s.session_key=?)",
+                (session, session),
+            ):
+                self._claim_wait_members(wait["session_key"], wait["project"], json.loads(wait["groups"]))
+            for row in self.db.all(
+                "SELECT * FROM scix_watches WHERE (? IS NULL OR session_key=?) ORDER BY id",
+                (session, session),
+            ):
                 result = self.status(row)
                 if result is None:
                     continue
@@ -338,7 +380,9 @@ class SessionWatches:
                 else:
                     self.db.run("DELETE FROM scix_watches WHERE id = ?", (row["id"],))
             events = self.db.all(
-                "SELECT * FROM scix_deliveries WHERE acknowledged = 0 ORDER BY id LIMIT 100"
+                "SELECT * FROM scix_deliveries WHERE acknowledged=0 AND (? IS NULL OR session_key=?) "
+                "ORDER BY id LIMIT 100",
+                (session, session),
             )
             for event in events:
                 event["delivery_key"] = f"{self.identity}:{event['id']}"
@@ -396,7 +440,8 @@ class DesktopTransport:
                 await result(scope, receive, send)
             return
         if path == "/scix/deliveries" and scope["method"] == "GET":
-            await JSONResponse(self.watches.pending())(scope, receive, send)
+            session = Request(scope).query_params.get("session")
+            await JSONResponse(self.watches.pending(session))(scope, receive, send)
             return
         if path == "/scix/deliveries" and scope["method"] == "POST":
             ids = await Request(scope, receive).json()
@@ -466,7 +511,7 @@ def serve(home: Path):
         daemon.global_cfg = dataclasses.replace(daemon.global_cfg, port=port)
         transport = DesktopTransport(daemon, token)
         ready = config.run_dir() / "scix.json"
-        _write_atomic(ready, json.dumps({"port": port, "token": token, "protocol": 4}), 0o600)
+        _write_atomic(ready, json.dumps({"port": port, "token": token, "protocol": 5}), 0o600)
         try:
             uvicorn.Server(uvicorn.Config(
                 transport, log_level="warning", access_log=False, timeout_graceful_shutdown=3,

@@ -115,13 +115,12 @@ async function notify(ctx, runtime, store, session, auth, events, signal) {
   }
 }
 
-export async function deliver(ctx, events, signal) {
+export async function deliver(ctx, sessionId, readEvents, signal) {
   const runtime = ctx.get("brainRuntime");
   const store = ctx.get("brainStore");
   if (!runtime || !store || !ctx.get("brainSessionAccess")) {
     throw new Error("SciX session runtime is not ready for HPCPort delivery.");
   }
-  const sessionId = events[0].session_key;
   if (runtime.runIdOfSession(sessionId)) return [];
   const session = await store.readSession(sessionId);
   if (!session || session.parent || session.kind !== "user" || !isAbsolute(session.workspacePath)) {
@@ -132,6 +131,9 @@ export async function deliver(ctx, events, signal) {
   try {
     return await runtime.command(sessionId, async () => {
       if (runtime.runIdOfSession(sessionId)) return [];
+      // A user turn may have registered a group since the initial queue scan.
+      const events = (await readEvents(sessionId)).slice(0, 12);
+      if (!events.length) return [];
       const { deliveries, outcomes } = await receipts(store, sessionId);
       const pending = events.filter(event => !deliveries.has(event.delivery_key) && !outcomes.has(event.outcome));
       if (pending.length) {

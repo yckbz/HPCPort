@@ -88,40 +88,101 @@ def test_desktop_transport_uses_existing_approval_service(hpc_home, tmp_path):
         assert client.get("/scix/deliveries").json() == []
 
 
-def test_native_wait_and_terminal_operation_survive_bridge_reload(hpc_home, tmp_path):
+@pytest.mark.parametrize("condition", ["all", "any", "timeout", "prequeued"])
+def test_native_wait_owns_its_operations_through_resolution_and_reload(
+    hpc_home, tmp_path, monkeypatch, condition,
+):
     daemon, _, _, _, _, local = _make_app(hpc_home, tmp_path)
     desktop = DesktopTransport(daemon, "test-secret", start_loop=False)
+    a, b = [daemon.db.insert(
+        "ops", project="demo", kind="exec", cluster="bare1", spec="{}",
+        limit_s=60, state="running", started=daemon.now(),
+    ) for _ in range(2)]
+    owner = "group-session"
+    desktop.watches.track("demo", owner, "op", a, call_id="first")
+    desktop.watches.track("demo", owner, "op", b, call_id="second")
+    desktop.watches.track("demo", "other-session", "op", a, call_id="other")
+
+    def finish(ident):
+        with daemon.lock:
+            daemon.db.update("ops", {"id": ident}, state="ended", result=json.dumps({"rc": 0}))
+            daemon.waits.evaluate()
+
     with TestClient(
         desktop, base_url="http://127.0.0.1:8765",
-        headers={"x-hpcport-desktop": "test-secret", "x-hpcport-client": "session-one",
-                 **config.cwd_headers(str(local))},
+        headers={"x-hpcport-desktop": "test-secret", "x-hpcport-client": owner,
+                 "x-hpcport-scix-call": "wait-call", **config.cwd_headers(str(local))},
     ) as client:
         sid = _mcp_init_legacy(client, "/mcp")
-        result = _mcp_call(client, "/mcp", sid, 2, "tools/call", {
-            "name": "remote_exec",
-            "arguments": {"cluster": "bare1", "command": "sleep 30", "background": True},
-        })
-        assert not result["result"].get("isError", False)
-        result = _mcp_call(client, "/mcp", sid, 3, "tools/call", {
-            "name": "wait_for", "arguments": {"groups": [{"items": ["op:1"], "priority": 1}]},
-        })
-        assert "Registered background wait" in result["result"]["content"][0]["text"]
-        assert desktop.watches.pending() == []
-        with daemon.lock:
-            daemon.db.update("ops", {"id": 1}, state="ended", result=json.dumps({"rc": 0}))
-            daemon.waits.evaluate()
+        queue = f"/scix/deliveries?session={owner}"
+        if condition == "prequeued":
+            finish(a)
+            [stale] = client.get(queue).json()
+            assert stale["kind"] == "op" and stale["subject"] == str(a)
+
+        args = {
+            "name": "wait_for", "arguments": {
+                "groups": [{"items": [f"op:{a:02d}", f"op:{b}"], "priority": 2 if condition == "any" else 1}],
+                "timeout_h": 1,
+            },
+        }
+        for req_id in (2, 3):
+            result = _mcp_call(client, "/mcp", sid, req_id, "tools/call", args)["result"]
+            assert "Registered background wait #1" in result["content"][0]["text"]
+        assert client.get(queue).json() == []
+
+        if condition != "prequeued":
+            finish(a)
+        assert client.get(f"/scix/card?session={owner}&call=first").json()["status"] == "completed"
+        assert client.get(f"/scix/card?session={owner}&call=second").json()["status"] == "running"
         restored = SessionWatches(daemon)
-        events = restored.pending()
-        assert [(event["session_key"], event["kind"]) for event in events] == [
-            ("session-one", "op"), ("session-one", "wait"),
-        ]
+        if condition != "any":
+            assert restored.pending(owner) == []
+        [other] = restored.pending("other-session")
+        assert other["kind"] == "op" and other["subject"] == str(a)
+
+        if condition == "timeout":
+            deadline = daemon.db.one("SELECT timeout_at FROM waits WHERE id=1")["timeout_at"]
+            monkeypatch.setattr(daemon.waits, "now", lambda: deadline)
+            with daemon.lock:
+                daemon.waits.evaluate()
+        elif condition != "any":
+            finish(b)
+
+        [event] = restored.pending(owner)
+        assert (event["kind"], event["status"]) == ("wait", "timeout" if condition == "timeout" else "done")
+        assert restored.pending(owner) == [event]
+        restored.acknowledge([event["id"]])
+        finish(b)
+        assert client.get(f"/scix/card?session={owner}&call=second").json()["status"] == "completed"
+        assert client.get(queue).json() == []
+
         result = _mcp_call(client, "/mcp", sid, 4, "tools/call", {
-            "name": "jobs", "arguments": {"id": "op:1"},
+            "name": "jobs", "arguments": {"id": f"op:{a}"},
         })["result"]
-        assert result["_meta"]["hpcportOutcomes"] == [events[0]["outcome"]]
-        restored.acknowledge([event["id"] for event in events])
-        assert restored.pending() == []
-        daemon.gateway._status(daemon.gateway.op(1), stop=True)
+        assert result["_meta"]["hpcportOutcomes"] == [other["outcome"]]
+
+
+@pytest.mark.parametrize("fail_frac,status", [(None, None), (0.25, "fail")])
+def test_native_group_failure_is_a_wake_condition_only_when_requested(hpc_home, tmp_path, fail_frac, status):
+    daemon, _, _, _, _, _ = _make_app(hpc_home, tmp_path)
+    desktop = DesktopTransport(daemon, "test-secret", start_loop=False)
+    owner = "batch-group"
+    daemon.db.insert("batches", project="demo", batch="grouped", cluster="gpu01",
+                     workdir="/grouped", desc="test", created=daemon.now())
+    for state in ("queued", "failed"):
+        daemon.db.insert("jobs", project="demo", batch="grouped", submit_no=1, cluster="gpu01",
+                         workdir="/grouped", script=f"{state}.sh", state=state,
+                         t_register=daemon.now())
+    desktop.watches.track("demo", owner, "batch", "grouped", call_id="batch")
+    desktop.watches.register_wait("demo", owner, call_id="group",
+                                  groups=[{"items": ["grouped"]}], timeout_h=None,
+                                  fail_frac=fail_frac, note="")
+    with daemon.lock:
+        daemon.waits.evaluate()
+    events = desktop.watches.pending(owner)
+    assert [(event["kind"], event["status"]) for event in events] == ([("wait", status)] if status else [])
+    assert desktop.watches.card(desktop.watches.card_row(owner, "batch"))["active"]
 
 
 def test_native_slurm_submission_waits_for_human_then_delivers_completion(hpc_home, tmp_path):

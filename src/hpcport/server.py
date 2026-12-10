@@ -443,11 +443,11 @@ def build_mcp(daemon) -> MCPServer:
         watches = scix(ctx)
         if watches:
             def register(project, session, _tick):
-                wait = daemon.waits.register(
-                    project, session, groups=plain, fail_frac=fail_frac, timeout_h=timeout_h, note=note,
+                wait_id = watches.register_wait(
+                    project, session, call_id=_ctx_header(ctx, "x-hpcport-scix-call"),
+                    groups=plain, fail_frac=fail_frac, timeout_h=timeout_h, note=note,
                 )
-                track(ctx, project, session, "wait", wait["id"])
-                return f"Registered background wait #{wait['id']}. HPCPort will notify this session."
+                return f"Registered background wait #{wait_id}. HPCPort will notify this session when the wait resolves."
 
             return await run_tool(ctx, "wait_for", args, register, locked=True)
         stop = threading.Event()

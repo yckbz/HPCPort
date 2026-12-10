@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 
 const execute = promisify(execFile);
 const packageDir = fileURLToPath(new URL("./", import.meta.url));
-const protocol = 4;
+const protocol = 5;
 const inheritedVariables = [
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
   "TERM", "TZ", "SSH_AUTH_SOCK",

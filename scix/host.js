@@ -52,7 +52,7 @@ function dashboardResponse(upstream, downstream) {
 }
 
 function toolDescription(name, description) {
-  if (name === "wait_for") return "Register a durable background wait for batch and operation groups. Returns immediately. HPCPort wakes this conversation when its condition is met or it times out.";
+  if (name === "wait_for") return "Register a durable background wait for batch and operation groups. Returns immediately. Member cards update independently. The wait wakes this conversation once when its condition is met, its deadline passes, or an explicitly set failure threshold is crossed.";
   if (name === "submit") return "Submit existing Slurm scripts under a batch and attach the batch to this conversation. " +
     "If approval is needed, the job card shows the request and the submission proceeds automatically after the user approves. " +
     "Use the project's approved server and writable working directory. Include resource and time directives in the scripts.";
@@ -264,23 +264,23 @@ export function apply(ctx) {
   }
 
   let busy = false;
+  async function deliveryEvents(sessionId) {
+    const query = sessionId ? `?${new URLSearchParams({ session: sessionId })}` : "";
+    const response = await engine.request(`/scix/deliveries${query}`);
+    if (!response.ok) throw new Error(`HPCPort delivery query failed with HTTP ${response.status}.`);
+    return response.json();
+  }
+
   const pump = async () => {
     if (busy || stop.signal.aborted) return;
     busy = true;
     try {
       if (!(await engine.initialized())) return;
-      const response = await engine.request("/scix/deliveries");
-      if (!response.ok) throw new Error(`HPCPort delivery query failed with HTTP ${response.status}.`);
-      const bySession = new Map();
-      for (const event of await response.json()) {
-        if (!bySession.has(event.session_key)) bySession.set(event.session_key, []);
-        const group = bySession.get(event.session_key);
-        if (group.length < 12) group.push(event);
-      }
+      const sessions = new Set((await deliveryEvents()).map(event => event.session_key));
       let problem;
-      for (const events of bySession.values()) {
+      for (const session of sessions) {
         try {
-          const ids = await deliver(ctx, events, stop.signal);
+          const ids = await deliver(ctx, session, deliveryEvents, stop.signal);
           if (ids.length) {
             const ack = await engine.request("/scix/deliveries", {
               method: "POST", headers: { "content-type": "application/json" },
