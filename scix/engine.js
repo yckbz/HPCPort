@@ -10,6 +10,9 @@ const packageDir = fileURLToPath(new URL("./", import.meta.url));
 const protocol = 6;
 const healthTimeoutMs = 1200;
 const launchTimeoutMs = 15000;
+const stopTimeoutMs = 15000;
+// A launched service that exits at once may have lost to a concurrent launch; wait briefly for that one.
+const exitGraceMs = 2000;
 const inheritedVariables = [
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
   "TERM", "TZ", "SSH_AUTH_SOCK",
@@ -116,12 +119,13 @@ export class Engine {
     const { python, env } = await this.python();
     await mkdir(join(this.data, "run"), { mode: 0o700, recursive: true });
     const log = await open(join(this.data, "run", "scix.log"), "a", 0o600);
-    const launched = { error: undefined };
+    const launched = { error: undefined, exitedAt: undefined };
     try {
       const child = spawn(python, this.args("serve"), {
         env, cwd: this.packageRoot, detached: true, stdio: ["ignore", log.fd, log.fd],
       });
       child.once("error", error => { launched.error = error; });
+      child.once("exit", () => { launched.exitedAt = Date.now(); });
       child.unref();
     } finally {
       await log.close();
@@ -150,6 +154,9 @@ export class Engine {
         }
       } else if (!running && !launched) {
         await start();
+      }
+      if (launched?.exitedAt !== undefined && !running?.ready && Date.now() - launched.exitedAt >= exitGraceMs) {
+        throw new Error(`The bundled HPCPort service stopped while starting. See ${join(this.data, "run", "scix.log")}.`);
       }
       if (Date.now() >= expires) {
         throw new Error(running && !running.ready
@@ -180,9 +187,21 @@ export class Engine {
     }
     this.forget(endpoint);
     process.kill(pid, "SIGTERM");
-    const expires = Date.now() + 8000;
+    // The service closes its port before it finishes open connections and releases its
+    // instance lock, so wait for the process itself to end before starting another.
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        if (error.code === "ESRCH") return false;
+        if (error.code === "EPERM") return true;
+        throw error;
+      }
+    };
+    const expires = Date.now() + stopTimeoutMs;
     while (Date.now() < expires) {
-      if (!(await this.existing())) return;
+      if (!alive()) return;
       await delay(150, undefined, { signal: this.signal });
     }
     throw new Error("The previous HPCPort plugin service is still stopping.");
