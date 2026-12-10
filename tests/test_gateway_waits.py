@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -386,6 +387,31 @@ def test_background_limit_counts_starting_ops_and_precedes_approval(hpc_home, tm
         d.gateway.exec("p1", "bare1", "rm -rf /opt/elsewhere", background=True)
     assert exc2.value.code == "too_many_background"
     assert d.approvals.pending_count() == 0
+
+
+def test_op_directories_are_unique_and_never_reused(hpc_home, tmp_path, monkeypatch):
+    d, _, _, remote = _setup_gateway(hpc_home, tmp_path)
+    first = d.gateway.exec("p1", "bare1", "echo FIRST")
+    ops = remote / "p1_bare" / ".hpcport" / "ops"
+    parent, name = first["op"]["dir"].rsplit("/", 1)
+    op_id, token = name.split("_")
+    assert parent == str(ops) and int(op_id) == first["op"]["id"]
+    assert len(token) == 12 and int(token, 16) >= 0
+    second = d.gateway.exec("p1", "bare1", "echo SECOND")
+    assert second["op"]["dir"].rsplit("_", 1)[1] != token
+
+    # Another installation sharing this root left a directory under the next op's name:
+    # its rc must never be reported as this command's result.
+    monkeypatch.setattr("hpcport.gateway.secrets", SimpleNamespace(token_hex=lambda n: "f" * 2 * n))
+    next_id = d.db.one("SELECT seq FROM sqlite_sequence WHERE name = 'ops'")["seq"] + 1
+    stale = ops / ("%d_%s" % (next_id, "f" * 12))
+    stale.mkdir()
+    (stale / "rc").write_text("7\n")
+    with pytest.raises(GatewayError) as exc:
+        d.gateway.exec("p1", "bare1", "echo REUSED")
+    assert exc.value.code == "exec_failed"
+    assert (stale / "rc").read_text() == "7\n"
+    assert d.gateway.exec("p1", "bare1", "echo THIRD")["op"]["result"]["rc"] == 0
 
 
 def test_oversized_transfer_asks_for_approval(hpc_home, tmp_path):
