@@ -419,6 +419,33 @@ window.__ModuleLoader__.load({
           const [error, setError] = React.useState("");
           const iframe = React.useRef(null);
           const opening = React.useRef(false);
+          const [frame, setFrame] = React.useState({ attempt: 0, broken: false });
+          const frameCheck = React.useRef();
+
+          React.useEffect(() => () => clearTimeout(frameCheck.current), []);
+
+          // The bundled service serves the page and its assets. When the styles or the script
+          // did not load, for example while the service starts, offer a reload instead.
+          function checkFrame(attempt) {
+            clearTimeout(frameCheck.current);
+            const started = Date.now();
+            const check = () => {
+              let doc;
+              try { doc = iframe.current?.contentDocument; } catch { return; }
+              if (!doc?.documentElement) return;
+              const stylesheet = doc.querySelector('link[rel="stylesheet"]');
+              const styled = Boolean(stylesheet?.sheet);
+              // app.js marks the embedded page once its module and translations have loaded.
+              const scripted = doc.documentElement.dataset.hpcportEmbedded !== undefined;
+              if (styled && scripted) return;
+              if (styled && Date.now() - started < 5000) {
+                frameCheck.current = setTimeout(check, 250);
+                return;
+              }
+              setFrame(current => current.attempt === attempt ? { attempt, broken: true } : current);
+            };
+            check();
+          }
 
           React.useEffect(() => {
             pendingVisit = undefined;
@@ -485,10 +512,15 @@ window.__ModuleLoader__.load({
             error && h("p", { role: "alert" }, error),
             !initialized && h(SetupPage, { setup }),
             initialized && !launch && !error && h("p", { role: "status" }, "正在打开管理页…"),
-            initialized && launch && h("iframe", {
+            initialized && launch && frame.broken && h("div", { role: "alert" },
+              h("p", {}, "HPCPort 管理页没有完整加载，后台服务可能仍在启动。"),
+              button("重新加载", () => setFrame(current => ({ attempt: current.attempt + 1, broken: false })))),
+            initialized && launch && !frame.broken && h("iframe", {
+              key: frame.attempt,
               ref: iframe,
               title: "HPCPort 工作台",
               src: source + (visit.tab ? `#${visit.tab}` : ""),
+              onLoad: () => checkFrame(frame.attempt),
             }));
         }
 
