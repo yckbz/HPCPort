@@ -459,9 +459,15 @@ def test_engine_installs_locked_dependencies_on_demand_and_caches_them(tmp_path)
     data_dir = tmp_path / "home" / "hpcport"
     calls_log = tmp_path / "pip-calls.log"
     fail_flag = tmp_path / "fail-pip"
+    abi_file = tmp_path / "abi-tag"
+    abi_file.write_text("cpython-312 macosx-11.0-arm64\n", encoding="utf-8")
     fake_python = tmp_path / "fake-python"
     fake_python.write_text(
         "#!/bin/sh\n"
+        f"if [ \"$1\" = '-B' ] && [ \"$2\" = '-c' ]; then\n"
+        f"  cat {shlex.quote(str(abi_file))}\n"
+        "  exit 0\n"
+        "fi\n"
         f"echo \"$*\" >> {shlex.quote(str(calls_log))}\n"
         f"if [ -f {shlex.quote(str(fail_flag))} ]; then\n"
         "  echo 'simulated offline error' >&2\n"
@@ -482,7 +488,8 @@ def test_engine_installs_locked_dependencies_on_demand_and_caches_them(tmp_path)
     (offline_pkg / "python").mkdir(parents=True)
 
     # 2. Pure-source bundle with requirements.lock: installs atomically beside data_dir,
-    #    cleans staging on failure, coalesces concurrent calls, and caches across calls.
+    #    cleans staging on failure, coalesces concurrent calls, caches across calls, and
+    #    reinstalls into a separate directory when the Python ABI changes at the same path.
     source_pkg = tmp_path / "source-pkg"
     (source_pkg / "python").mkdir(parents=True)
     (source_pkg / "requirements.lock").write_text("demo==1.0.0 --hash=sha256:00\n", encoding="utf-8")
@@ -537,11 +544,26 @@ await assert.rejects(() => access({json.dumps(str(data_dir))}));
 // Third call reuses the cached directory without invoking pip again.
 const third = await source.python();
 assert.equal(third.env.PYTHONPATH, first.env.PYTHONPATH);
+
+// An upgraded Python ABI at the same path gets its own cache directory and installs fresh wheels.
+await writeFile({json.dumps(str(abi_file))}, "cpython-313 macosx-11.0-arm64\\n");
+const upgraded = new Engine({{
+  data: {json.dumps(str(data_dir))},
+  legacy: {json.dumps(str(tmp_path / "legacy"))},
+  python: resolvePython,
+  signal: stop.signal,
+  packageRoot: {json.dumps(str(source_pkg))},
+}});
+const upgradedEnv = await upgraded.python();
+const upgradedParts = upgradedEnv.env.PYTHONPATH.split(delimiter);
+assert.equal(upgradedParts.length, 2);
+assert.notEqual(upgradedParts[1], parts[1]);
+await access(join(upgradedParts[1], ".ready"));
 """
     subprocess.run(["node", "--input-type=module", "-e", script], check=True)
     calls = calls_log.read_text(encoding="utf-8").splitlines()
-    # One failed attempt + one successful coalesced attempt; never called for offline bundle or cache hit.
-    assert len(calls) == 2
+    # One failed attempt + one coalesced 3.12 install + one 3.13 ABI upgrade install.
+    assert len(calls) == 3
     for line in calls:
         assert "-m pip install" in line
         assert "--no-deps" in line and "--only-binary :all:" in line and "--require-hashes" in line

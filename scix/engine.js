@@ -39,6 +39,35 @@ export class Engine {
     this.packageRoot = packageRoot;
   }
 
+  pythonAbi(runtime) {
+    if (this.probedAbi?.python !== runtime.python) {
+      const inherited = Object.fromEntries(inheritedVariables
+        .filter(key => process.env[key] !== undefined)
+        .map(key => [key, process.env[key]]));
+      const env = {
+        ...inherited,
+        ...runtime.env,
+        PYTHONNOUSERSITE: "1",
+        PYTHONDONTWRITEBYTECODE: "1",
+      };
+      delete env.PYTHONPATH;
+      const promise = execute(runtime.python, [
+        "-B", "-c", "import sys, sysconfig; print(sys.implementation.cache_tag, sysconfig.get_platform())",
+      ], {
+        env, cwd: this.packageRoot, signal: this.signal, timeout: 15000,
+      }).then(({ stdout }) => {
+        const abi = stdout.trim();
+        if (!abi) throw new Error("Unable to identify the managed Python ABI.");
+        return abi;
+      }).catch(error => {
+        if (this.probedAbi?.promise === promise) this.probedAbi = undefined;
+        throw error;
+      });
+      this.probedAbi = { python: runtime.python, promise };
+    }
+    return this.probedAbi.promise;
+  }
+
   async ensureDependencies(runtime) {
     const lockPath = join(this.packageRoot, "requirements.lock");
     let lock;
@@ -49,8 +78,11 @@ export class Engine {
       throw error;
     }
     // Store cached wheels beside this.data (never inside it) so first-time initialize_data()
-    // still sees a clean destination path, and key by both lockfile and Python runtime path.
-    const key = createHash("sha256").update(lock).update("\0").update(runtime.python).digest("hex").slice(0, 16);
+    // still sees a clean destination path, and key by lockfile, runtime path and Python ABI.
+    const abi = await this.pythonAbi(runtime);
+    const key = createHash("sha256")
+      .update(lock).update("\0").update(runtime.python).update("\0").update(abi)
+      .digest("hex").slice(0, 16);
     const root = join(dirname(this.data), "hpcport-deps");
     const target = join(root, key);
     const ready = join(target, ".ready");
