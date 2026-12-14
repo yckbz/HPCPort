@@ -18,6 +18,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "scix"
 FORMATS = ("zip", "tgz")
+NATIVE_SUFFIXES = (".so", ".dylib", ".dll", ".pyd", ".node")
 
 
 def run(*argv: str, **kwargs):
@@ -82,6 +83,15 @@ def write_build_id(bundle: Path) -> str:
     return build
 
 
+def find_native_binaries(bundle: Path) -> list[str]:
+    """Return relative paths of native shared libraries inside `bundle`."""
+    return sorted(
+        path.relative_to(bundle).as_posix()
+        for path in bundle.rglob("*")
+        if path.is_file() and path.name.lower().endswith(NATIVE_SUFFIXES)
+    )
+
+
 def write_archive(bundle: Path, output: Path, fmt: str) -> None:
     """Write `bundle` atomically as a `.zip` or an npm-compatible `package/` `.tgz`."""
     if fmt not in FORMATS:
@@ -132,11 +142,19 @@ def main():
             shutil.copyfile(SOURCE / name, bundle / name)
         shutil.copyfile(ROOT / "LICENSE", bundle / "LICENSE")
         python = bundle / "python"
+        # Coral rejects native binaries (.so/.dylib/.node) in uploaded npm .tgz packages.
+        # Keep .zip self-contained with preinstalled wheels; ship .tgz as pure source +
+        # requirements.lock so Engine installs the hash-verified wheels on first use.
+        bundle_deps = fmt == "zip"
+        deps = python if bundle_deps else Path(temporary) / "deps"
         run(
-            "uv", "pip", "install", "--only-binary", ":all:", "--no-compile", "--target", str(python),
+            "uv", "pip", "install", "--only-binary", ":all:", "--no-compile", "--target", str(deps),
             "--python", args.python, "-r", str(SOURCE / "requirements.lock"),
         )
-        shutil.copytree(ROOT / "src" / "hpcport", python / "hpcport", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(ROOT / "src" / "hpcport", python / "hpcport",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
+        if not bundle_deps:
+            shutil.copyfile(SOURCE / "requirements.lock", bundle / "requirements.lock")
         # Derive the native tool schemas from the same definitions exposed to other MCP clients,
         # with the SciX wording and parameters from prompts.py.
         with tempfile.TemporaryDirectory() as home:
@@ -152,13 +170,18 @@ print('export const toolDefinitions = ' + json.dumps([
     for tool in tools
 ], indent=2) + ';')
 """
+            python_path = str(python) if bundle_deps else os.pathsep.join((str(python), str(deps)))
             result = run(args.python, "-B", "-c", generate, capture_output=True, text=True,
-                         env={**os.environ, "HPCPORT_HOME": home, "PYTHONPATH": str(python)})
+                         env={**os.environ, "HPCPORT_HOME": home, "PYTHONPATH": python_path})
         generated = result.stdout
         definitions = json.loads(generated.removeprefix("export const toolDefinitions = ").strip().rstrip(";"))
         if len(definitions) != 10 or not all("inputSchema" in tool for tool in definitions):
             raise RuntimeError("Failed to generate all ten MCP tool schemas")
         (bundle / "tools.generated.js").write_text(generated, encoding="utf-8")
+        if not bundle_deps:
+            native = find_native_binaries(bundle)
+            if native:
+                raise RuntimeError(f"Pure-source {fmt} bundle must not contain native binaries: {', '.join(native)}")
         write_build_id(bundle)
         write_archive(bundle, output, fmt)
         print(output)

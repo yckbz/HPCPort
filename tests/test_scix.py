@@ -443,6 +443,17 @@ def test_build_id_follows_bundle_contents_and_is_written_to_the_bundle(tmp_path)
     assert build.bundle_id(bundle) not in (first, changed)
 
 
+def test_build_find_native_binaries_detects_shared_libraries(tmp_path):
+    build = _load_scix_build()
+    bundle = tmp_path / "bundle"
+    (bundle / "python" / "pkg").mkdir(parents=True)
+    (bundle / "python" / "pkg" / "pure.py").write_text("x = 1\n", encoding="utf-8")
+    assert build.find_native_binaries(bundle) == []
+    (bundle / "python" / "pkg" / "ext.cpython-312-darwin.so").write_bytes(b"\x00")
+    (bundle / "native.node").write_bytes(b"\x00")
+    assert build.find_native_binaries(bundle) == ["native.node", "python/pkg/ext.cpython-312-darwin.so"]
+
+
 def test_engine_installs_locked_dependencies_on_demand_and_caches_them(tmp_path):
     engine_path = Path(__file__).resolve().parents[1] / "scix" / "engine.js"
     data_dir = tmp_path / "home" / "hpcport"
