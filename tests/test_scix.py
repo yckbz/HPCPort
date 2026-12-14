@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import shlex
 import stat
+import subprocess
 import tarfile
 import zipfile
 
@@ -440,3 +441,96 @@ def test_build_id_follows_bundle_contents_and_is_written_to_the_bundle(tmp_path)
     assert changed != first
     (bundle / "python" / "mod.py").rename(bundle / "python" / "other.py")
     assert build.bundle_id(bundle) not in (first, changed)
+
+
+def test_engine_installs_locked_dependencies_on_demand_and_caches_them(tmp_path):
+    engine_path = Path(__file__).resolve().parents[1] / "scix" / "engine.js"
+    data_dir = tmp_path / "home" / "hpcport"
+    calls_log = tmp_path / "pip-calls.log"
+    fail_flag = tmp_path / "fail-pip"
+    fake_python = tmp_path / "fake-python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        f"echo \"$*\" >> {shlex.quote(str(calls_log))}\n"
+        f"if [ -f {shlex.quote(str(fail_flag))} ]; then\n"
+        "  echo 'simulated offline error' >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "target=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = '--target' ]; then target=\"$2\"; shift 2; else shift; fi\n"
+        "done\n"
+        "mkdir -p \"$target\"\n"
+        "printf 'installed\\n' > \"$target/marker.py\"\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+
+    # 1. Offline bundle without requirements.lock: never runs pip and keeps single PYTHONPATH entry.
+    offline_pkg = tmp_path / "offline-pkg"
+    (offline_pkg / "python").mkdir(parents=True)
+
+    # 2. Pure-source bundle with requirements.lock: installs atomically beside data_dir,
+    #    cleans staging on failure, coalesces concurrent calls, and caches across calls.
+    source_pkg = tmp_path / "source-pkg"
+    (source_pkg / "python").mkdir(parents=True)
+    (source_pkg / "requirements.lock").write_text("demo==1.0.0 --hash=sha256:00\n", encoding="utf-8")
+
+    script = f"""
+import assert from "node:assert/strict";
+import {{ access, readdir, unlink, writeFile }} from "node:fs/promises";
+import {{ delimiter, join }} from "node:path";
+import {{ pathToFileURL }} from "node:url";
+const {{ Engine }} = await import(pathToFileURL({json.dumps(str(engine_path))}).href);
+
+const stop = new AbortController();
+const resolvePython = async () => ({{ python: {json.dumps(str(fake_python))}, env: {{}} }});
+
+const offline = new Engine({{
+  data: {json.dumps(str(data_dir))},
+  legacy: {json.dumps(str(tmp_path / "legacy"))},
+  python: resolvePython,
+  signal: stop.signal,
+  packageRoot: {json.dumps(str(offline_pkg))},
+}});
+const offlineEnv = await offline.python();
+assert.equal(offlineEnv.env.PYTHONPATH, {json.dumps(str(offline_pkg / "python"))});
+
+const source = new Engine({{
+  data: {json.dumps(str(data_dir))},
+  legacy: {json.dumps(str(tmp_path / "legacy"))},
+  python: resolvePython,
+  signal: stop.signal,
+  packageRoot: {json.dumps(str(source_pkg))},
+}});
+
+// Failed install cleans up staging and leaves data_dir untouched.
+await writeFile({json.dumps(str(fail_flag))}, "1");
+await assert.rejects(() => source.python(), /simulated offline error/);
+const depsRoot = {json.dumps(str(tmp_path / "home" / "hpcport-deps"))};
+assert.deepEqual(await readdir(depsRoot), []);
+await assert.rejects(() => access({json.dumps(str(data_dir))}));
+
+// Subsequent concurrent calls succeed with a single pip invocation and keep data_dir absent.
+await unlink({json.dumps(str(fail_flag))});
+const [first, second] = await Promise.all([source.python(), source.python()]);
+assert.equal(first.env.PYTHONPATH, second.env.PYTHONPATH);
+const parts = first.env.PYTHONPATH.split(delimiter);
+assert.equal(parts.length, 2);
+assert.equal(parts[0], {json.dumps(str(source_pkg / "python"))});
+assert.ok(parts[1].startsWith(depsRoot + "/"));
+await access(join(parts[1], "marker.py"));
+await access(join(parts[1], ".ready"));
+await assert.rejects(() => access({json.dumps(str(data_dir))}));
+
+// Third call reuses the cached directory without invoking pip again.
+const third = await source.python();
+assert.equal(third.env.PYTHONPATH, first.env.PYTHONPATH);
+"""
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True)
+    calls = calls_log.read_text(encoding="utf-8").splitlines()
+    # One failed attempt + one successful coalesced attempt; never called for offline bundle or cache hit.
+    assert len(calls) == 2
+    for line in calls:
+        assert "-m pip install" in line
+        assert "--no-deps" in line and "--only-binary :all:" in line and "--require-hashes" in line

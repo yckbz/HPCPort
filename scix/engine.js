@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
-import { access, mkdir, open, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { access, mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { basename, delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -12,6 +13,7 @@ const healthTimeoutMs = 1200;
 const staleRecheckMs = 60000;
 const launchTimeoutMs = 15000;
 const stopTimeoutMs = 15000;
+const depInstallTimeoutMs = 300000;
 // A launched service that exits at once may have lost to a concurrent launch; wait briefly for that one.
 const exitGraceMs = 2000;
 // A service started without build.json records no build.
@@ -19,6 +21,13 @@ const sameBuild = (running, expected) => (running ?? null) === (expected ?? null
 const inheritedVariables = [
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
   "TERM", "TZ", "SSH_AUTH_SOCK",
+];
+const pipVariables = [
+  ...inheritedVariables,
+  "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+  "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+  "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_TRUSTED_HOST",
+  "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
 ];
 
 export class Engine {
@@ -30,21 +39,93 @@ export class Engine {
     this.packageRoot = packageRoot;
   }
 
+  async ensureDependencies(runtime) {
+    const lockPath = join(this.packageRoot, "requirements.lock");
+    let lock;
+    try {
+      lock = await readFile(lockPath);
+    } catch (error) {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    }
+    // Store cached wheels beside this.data (never inside it) so first-time initialize_data()
+    // still sees a clean destination path, and key by both lockfile and Python runtime path.
+    const key = createHash("sha256").update(lock).update("\0").update(runtime.python).digest("hex").slice(0, 16);
+    const root = join(dirname(this.data), "hpcport-deps");
+    const target = join(root, key);
+    const ready = join(target, ".ready");
+    try {
+      await access(ready);
+      return target;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    if (this.preparingDeps?.key !== key) {
+      const promise = this.installDependencies(runtime, lockPath, root, target, ready).finally(() => {
+        if (this.preparingDeps?.promise === promise) this.preparingDeps = undefined;
+      });
+      this.preparingDeps = { key, promise };
+    }
+    return this.preparingDeps.promise;
+  }
+
+  async installDependencies(runtime, lockPath, root, target, ready) {
+    await mkdir(root, { mode: 0o700, recursive: true });
+    const staging = await mkdtemp(join(root, `.installing-${basename(target)}-`));
+    try {
+      const inherited = Object.fromEntries(pipVariables
+        .filter(key => process.env[key] !== undefined)
+        .map(key => [key, process.env[key]]));
+      const env = {
+        ...inherited,
+        ...runtime.env,
+        PYTHONNOUSERSITE: "1",
+        PYTHONDONTWRITEBYTECODE: "1",
+      };
+      delete env.PYTHONPATH;
+      await execute(runtime.python, [
+        "-m", "pip", "install",
+        "--disable-pip-version-check", "--no-input", "--no-deps",
+        "--only-binary", ":all:", "--require-hashes", "--no-compile",
+        "--target", staging, "-r", lockPath,
+      ], {
+        env, cwd: this.packageRoot, signal: this.signal, timeout: depInstallTimeoutMs,
+        maxBuffer: 16 * 1024 * 1024,
+      }).catch(error => {
+        this.signal.throwIfAborted();
+        const detail = (error.stderr || error.stdout || error.message || "").trim().split("\n").slice(-3).join(" | ");
+        throw new Error(`Unable to install HPCPort Python dependencies${detail ? `: ${detail.slice(-300)}` : "."}`);
+      });
+      await writeFile(join(staging, ".ready"), "ok\n", { mode: 0o600 });
+      try {
+        await rename(staging, target);
+      } catch (error) {
+        if (error.code !== "EEXIST" && error.code !== "ENOTEMPTY" && error.code !== "EACCES") throw error;
+        await access(ready);
+      }
+      return target;
+    } finally {
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   async python() {
     this.resolving ??= this.resolvePython().catch(error => {
       this.resolving = undefined;
       throw error;
     });
     const runtime = await this.resolving;
+    const dependencies = await this.ensureDependencies(runtime);
     const inherited = Object.fromEntries(inheritedVariables
       .filter(key => process.env[key] !== undefined)
       .map(key => [key, process.env[key]]));
+    const pythonPath = [join(this.packageRoot, "python"), ...(dependencies ? [dependencies] : [])].join(delimiter);
     return {
       python: runtime.python,
       env: {
         ...inherited,
         ...runtime.env,
-        PYTHONPATH: join(this.packageRoot, "python"),
+        PYTHONPATH: pythonPath,
         PYTHONNOUSERSITE: "1",
         PYTHONDONTWRITEBYTECODE: "1",
         HPCPORT_HOME: this.data,
